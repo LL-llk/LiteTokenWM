@@ -109,12 +109,41 @@ turns can produce similar-magnitude feature changes with opposite signs. The
 model should still receive signed `dyaw`, but evaluation must include
 turning-heavy subsets and action-dimension ablations.
 
+The action ablations are now complete for the Conv1x1 residual family:
+
+| model | test one-step NMSE | test H=4 NMSE | one-step vs no_action | H=4 vs no_action |
+|---|---:|---:|---:|---:|
+| no_action | 0.351431 | 0.456097 |  |  |
+| dx_only | 0.344340 | 0.452039 | 2.02% | 0.89% |
+| dy_only | 0.349021 | 0.453546 | 0.69% | 0.56% |
+| dyaw_only | 0.346763 | 0.452287 | 1.33% | 0.84% |
+| dx_dyaw | 0.343157 | 0.450172 | 2.35% | 1.30% |
+| full | 0.343038 | 0.449780 | 2.39% | 1.39% |
+
+Turning-heavy test subset:
+
+| model | one-step NMSE | H=4 NMSE | one-step vs no_action | H=4 vs no_action |
+|---|---:|---:|---:|---:|
+| no_action | 0.441960 | 0.521729 |  |  |
+| dx_only | 0.438920 | 0.520094 | 0.69% | 0.31% |
+| dy_only | 0.437861 | 0.524697 | 0.93% | -0.57% |
+| dyaw_only | 0.435264 | 0.525551 | 1.52% | -0.73% |
+| dx_dyaw | 0.435975 | 0.521957 | 1.35% | -0.04% |
+| full | 0.435525 | 0.521237 | 1.46% | 0.09% |
+
+The ablations show that action conditioning matters beyond no-action dynamics,
+but only modestly for this tiny Conv1x1 architecture. `dx_local` dominates broad
+improvement. `dyaw` is useful for one-step turning-heavy predictions, but the
+Conv1x1 family does not yet produce a meaningful H=4 turning-heavy rollout gain.
+This is exactly the gap the next spatial FiLM model should target.
+
 ## What Must Still Be Proven
 
 Before any planning claim:
 
-- an action-conditioned model must beat a no-action model
-- signed `dyaw` must matter on turning-heavy transitions
+- an action-conditioned spatial model must beat the no-action baseline by more
+  than the small Conv1x1 margins
+- signed `dyaw` must matter on turning-heavy transitions, especially H=4 rollout
 - recursive rollout error must degrade smoothly with horizon
 - goal scoring in DINO space must correlate with real navigation progress
 - candidate trajectory scoring must rank real future action sequences above
@@ -233,8 +262,9 @@ applied consistently to val/test.
 
 ## Recommended Experiment Order
 
-1. Run the no-action ablation.
-2. Run action-dimension ablations: dx-only, dyaw-only, dx+dyaw, full action.
+1. Done: run the no-action ablation.
+2. Done: run action-dimension ablations: dx-only, dy-only, dyaw-only, dx+dyaw,
+   full action.
 3. Train `ActionFiLM3x3Lite` one-step.
 4. Add H=4 rollout training only if one-step and recursive H=4 metrics justify
    it.
@@ -246,10 +276,18 @@ applied consistently to val/test.
 
 Do not increase model capacity if:
 
-- no-action is within a small margin of action-conditioned performance
-- turning-heavy transitions do not benefit from `dyaw`
+- no-action remains within a small margin of action-conditioned performance after
+  adding lightweight spatial mixing
+- turning-heavy H=4 rollout does not benefit from signed `dyaw`
 - H=4 rollout is unstable or worse than identity
 - goal-distance ranking fails on real future windows
 
 In those cases, revisit action normalization, loss weighting, action/latent
 alignment, or goal-distance definitions before building a planner.
+
+Current decision:
+
+Proceed to `ActionFiLM3x3Lite`, but treat it as a targeted diagnostic model, not
+as a planner. The required pass condition is stronger than the Conv1x1 result:
+`full` or `dx_dyaw` should beat no-action on test one-step, test H=4 rollout, and
+turning-heavy H=4 rollout by a clear margin.

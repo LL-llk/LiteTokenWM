@@ -99,6 +99,86 @@ reports/recon_dinov2/baseline_metrics.json
 reports/recon_dinov2/baseline_eval_summary.json
 ```
 
+## Action Ablation Status
+
+The first action ablation run compared identity, no-action residual dynamics,
+and Conv1x1 FiLM residual models using selected continuous-action dimensions.
+All models used the same train/val/test splits, 10 epochs, batch size 32, MPS,
+and the same one-step loss family. Checkpoints and reports are ignored under
+`checkpoints/` and `reports/`.
+
+Command:
+
+```bash
+PYTHONPATH=src .venv/bin/python tools/recon/run_latent_action_ablations.py \
+  --latent-root data/processed/recon_dinov2_vits14_224 \
+  --history-len 1 \
+  --rollout-horizon 4 \
+  --epochs 10 \
+  --batch-size 32 \
+  --device auto
+```
+
+Action normalizers were fit on selected train-split dimensions only:
+
+- `dx_only`: `[dx_local]`
+- `dy_only`: `[dy_local]`
+- `dyaw_only`: `[dyaw]`
+- `dx_dyaw`: `[dx_local, dyaw]`
+- `full`: `[dx_local, dy_local, dyaw]`
+
+One-step normalized MSE:
+
+| model | val | test | test vs identity | test vs no_action |
+|---|---:|---:|---:|---:|
+| identity | 0.424515 | 0.427939 |  | -21.77% |
+| no_action | 0.346208 | 0.351431 | 17.88% |  |
+| dx_only | 0.339912 | 0.344340 | 19.54% | 2.02% |
+| dy_only | 0.344036 | 0.349021 | 18.44% | 0.69% |
+| dyaw_only | 0.342062 | 0.346763 | 18.97% | 1.33% |
+| dx_dyaw | 0.338337 | 0.343157 | 19.81% | 2.35% |
+| full | 0.338554 | 0.343038 | 19.84% | 2.39% |
+
+H=4 recursive rollout normalized MSE:
+
+| model | val | test | test vs identity | test vs no_action |
+|---|---:|---:|---:|---:|
+| identity | 0.573443 | 0.577635 |  | -26.65% |
+| no_action | 0.447268 | 0.456097 | 21.04% |  |
+| dx_only | 0.444862 | 0.452039 | 21.74% | 0.89% |
+| dy_only | 0.447529 | 0.453546 | 21.48% | 0.56% |
+| dyaw_only | 0.444764 | 0.452287 | 21.70% | 0.84% |
+| dx_dyaw | 0.442452 | 0.450172 | 22.07% | 1.30% |
+| full | 0.442213 | 0.449780 | 22.13% | 1.39% |
+
+Test turning-heavy subset normalized MSE:
+
+| model | one-step | one-step vs no_action | H=4 | H=4 vs no_action |
+|---|---:|---:|---:|---:|
+| no_action | 0.441960 |  | 0.521729 |  |
+| dx_only | 0.438920 | 0.69% | 0.520094 | 0.31% |
+| dy_only | 0.437861 | 0.93% | 0.524697 | -0.57% |
+| dyaw_only | 0.435264 | 1.52% | 0.525551 | -0.73% |
+| dx_dyaw | 0.435975 | 1.35% | 0.521957 | -0.04% |
+| full | 0.435525 | 1.46% | 0.521237 | 0.09% |
+
+Test forward subset signal:
+
+- `full` improves over no-action by 10.32% on one-step forward-slow and 0.64%
+  on one-step forward-fast.
+- `full` improves over no-action by 3.71% on H=4 forward-slow and 0.58% on H=4
+  forward-fast.
+
+Interpretation:
+
+- Action conditioning does beat no-action overall, but the margin is modest.
+- `dx_local` carries most of the broad one-step improvement.
+- `dyaw` helps one-step turning-heavy transitions, but this does not yet become
+  a strong H=4 turning-heavy rollout advantage in the Conv1x1 family.
+- `dy_local` is weak alone and is not clearly useful in the full model.
+- Gains are not only from forward-fast samples; forward-slow improvements are
+  larger.
+
 Comprehensive audit command:
 
 ```bash
@@ -126,7 +206,9 @@ Criteria for moving beyond this baseline:
 
 Recommended branches from here:
 
-- If the minimal baseline passes, try a CNN+FiLM 3x3 residual model next.
+- The action ablations justify trying `ActionFiLM3x3Lite` next, but the go/no-go
+  metric must emphasize H=4 turning-heavy rollout, where Conv1x1 action gains
+  were marginal.
 - If rollout drifts, try multi-step training or ConvGRU+FiLM.
 - If one-step fails, revisit action normalization, latent loss, and action/latent
   alignment before increasing model capacity.

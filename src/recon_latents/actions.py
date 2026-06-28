@@ -9,6 +9,14 @@ import numpy as np
 
 
 DEFAULT_ATOMIC_LABELS = ["adjust left", "adjust right", "go forward", "turn left", "turn right"]
+CONTINUOUS_ACTION_NAMES = ["dx_local", "dy_local", "dyaw"]
+ACTION_DIM_PRESETS = {
+    "full": [0, 1, 2],
+    "dx_only": [0],
+    "dy_only": [1],
+    "dyaw_only": [2],
+    "dx_dyaw": [0, 2],
+}
 
 
 def wrap_to_pi(angle: np.ndarray) -> np.ndarray:
@@ -133,3 +141,26 @@ class ActionNormalizer:
 
 def _is_torch_tensor(value: Any) -> bool:
     return value.__class__.__module__.startswith("torch") and value.__class__.__name__ == "Tensor"
+
+
+def action_dim_indices(preset: str) -> list[int]:
+    """Return continuous-action column indices for a named ablation preset."""
+    if preset not in ACTION_DIM_PRESETS:
+        options = ", ".join(sorted(ACTION_DIM_PRESETS))
+        raise ValueError(f"unknown action dim preset {preset!r}; expected one of: {options}")
+    return list(ACTION_DIM_PRESETS[preset])
+
+
+def action_dim_names(preset: str) -> list[str]:
+    return [CONTINUOUS_ACTION_NAMES[index] for index in action_dim_indices(preset)]
+
+
+def select_action_dims(actions: Any, preset: str) -> Any:
+    """Select continuous-action dimensions from an array or tensor."""
+    indices = action_dim_indices(preset)
+    if _is_torch_tensor(actions):
+        import torch
+
+        index = torch.as_tensor(indices, device=actions.device, dtype=torch.long)
+        return torch.index_select(actions, dim=-1, index=index)
+    return np.take(np.asarray(actions), indices, axis=-1)

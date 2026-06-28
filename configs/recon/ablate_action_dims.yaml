@@ -18,8 +18,13 @@ action_normalization:
   clipping: false
 
 ablations:
+  - name: no_action
+    action_dims: []
+    model: NoActionResidualBaseline
   - name: dx_only
     action_dims: [dx_local]
+  - name: dy_only
+    action_dims: [dy_local]
   - name: dyaw_only
     action_dims: [dyaw]
   - name: dx_dyaw
@@ -49,13 +54,20 @@ training:
   weight_decay: 0.0001
   seed: 17
   device: auto
-  checkpoint_dir: checkpoints/recon_latent_backbones/action_dim_ablations
+  checkpoint_dir: checkpoints/recon_latent_ablations
+  report_json: reports/recon_dinov2/action_ablation_metrics.json
+  report_markdown: reports/recon_dinov2/action_ablation_summary.md
 
 metrics:
+  - one_step_mse
   - one_step_normalized_mse
   - one_step_cosine_distance
   - h4_recursive_rollout_normalized_mse
+  - h4_recursive_rollout_mse
+  - latency_ms_per_forward
   - turning_heavy_subset_normalized_mse
+  - strongest_turn_subset_normalized_mse
+  - forward_slow_subset_normalized_mse
   - forward_fast_subset_normalized_mse
   - improvement_over_identity
   - improvement_over_no_action
@@ -63,4 +75,4 @@ metrics:
 stopping_criteria:
   selection_metric: val_one_step_normalized_mse
   patience_epochs: 5
-  pass_condition: full_continuous should beat no-action, and dyaw-containing variants should help on turning-heavy transitions.
+  pass_condition: full or dx_dyaw should beat no-action on test one-step, test H=4 rollout, and turning-heavy subsets without gains coming only from straight or forward-fast samples.

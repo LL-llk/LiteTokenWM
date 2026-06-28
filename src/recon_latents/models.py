@@ -17,6 +17,32 @@ class IdentityBaseline(nn.Module):
         return z_t[:, None].expand(-1, horizon, -1, -1, -1)
 
 
+class NoActionResidualBaseline(nn.Module):
+    """Small residual transition baseline with no action input."""
+
+    def __init__(self, channels: int = 384, hidden_dim: int = 128) -> None:
+        super().__init__()
+        self.channels = channels
+        self.hidden_dim = hidden_dim
+        self.in_proj = nn.Conv2d(channels, hidden_dim, kernel_size=1)
+        self.act = nn.GELU()
+        self.out_proj = nn.Conv2d(hidden_dim, channels, kernel_size=1)
+        nn.init.zeros_(self.out_proj.weight)
+        nn.init.zeros_(self.out_proj.bias)
+
+    def forward(self, z_t: torch.Tensor, action_t: torch.Tensor | None = None) -> torch.Tensor:
+        delta = self.out_proj(self.act(self.in_proj(z_t)))
+        return z_t + delta
+
+    def rollout(self, z_t: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
+        current = z_t
+        preds = []
+        for _ in range(actions.shape[1]):
+            current = self(current, None)
+            preds.append(current)
+        return torch.stack(preds, dim=1)
+
+
 class Conv1x1FiLMResidualBaseline(nn.Module):
     """Tiny action-conditioned residual transition model for DINO patch grids."""
 
