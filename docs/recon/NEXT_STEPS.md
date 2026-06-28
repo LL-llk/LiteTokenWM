@@ -561,3 +561,116 @@ Exact next decision:
    action/latent alignment.
 5. Only later consider DINO-WM-lite or an Action-AdaLN transformer.
 6. Do not proceed to CEM/MPC yet.
+
+## Warp Reproduction, Rollout-Loss, And Goal Ranking
+
+This stage reproduced the Action-Warp-Residual result, audited learned warp
+parameters, added H=4 rollout-loss training, and ran an offline goal-ranking
+sanity check. It still did not implement CEM/MPC, reconstruction, DINOv2
+training, or DINOv2 re-encoding.
+
+Execution note:
+
+- `--device auto` detects that MPS is available but
+  `aten::grid_sampler_2d_backward` is unsupported in PyTorch 2.12.1.
+- Warp training therefore falls back to local CPU.
+- Reports and checkpoints are ignored under `reports/` and `checkpoints/`.
+
+Reproduction command:
+
+```bash
+PYTHONPATH=src .venv/bin/python tools/recon/run_latent_warp_diagnostic.py \
+  --latent-root data/processed/recon_dinov2_vits14_224 \
+  --history-len 1 \
+  --rollout-horizon 4 \
+  --epochs 10 \
+  --batch-size 32 \
+  --device auto \
+  --report-path reports/recon_dinov2/action_warp_reproduce_metrics.json \
+  --markdown-path reports/recon_dinov2/action_warp_reproduce_summary.md
+```
+
+Reproduction result:
+
+| metric | anchor | reproduced |
+|---|---:|---:|
+| full warp-residual H=4 test NMSE | 0.407421 | 0.407421 |
+| full warp-residual turning-heavy H=4 | 0.471021 | 0.471021 |
+| full warp-residual strongest-turn H=4 | 0.493009 | 0.493009 |
+
+Warp-parameter audit on test:
+
+| model | warp mag mean | saturation any % | corr(warp mag, abs dyaw) | turn-heavy - straight | residual/warp |
+|---|---:|---:|---:|---:|---:|
+| action_affine_warp_only_dx_dyaw | 0.049164 | 0 | 0.906006 | 0.041533 | n/a |
+| action_affine_warp_residual_dx_dyaw | 0.044975 | 0 | 0.847838 | 0.034967 | 0.711250 |
+| action_affine_warp_residual_full | 0.048098 | 0 | 0.958734 | 0.051111 | 0.649717 |
+
+Parameter interpretation:
+
+- Do not assign physical signs to affine parameters; `affine_grid` maps output
+  coordinates to input coordinates.
+- Warp magnitudes correlate strongly with `abs(dyaw)` and are larger on
+  turning-heavy windows than straight-low-turn windows.
+- The full model shows empirical `dy_local` coupling through `ty` or warp
+  magnitude, but this is not a calibrated physical camera model.
+- No bounded parameter showed saturation.
+
+H=4 mixed rollout-loss command:
+
+```bash
+PYTHONPATH=src .venv/bin/python tools/recon/run_latent_warp_rollout_loss.py \
+  --latent-root data/processed/recon_dinov2_vits14_224 \
+  --history-len 1 \
+  --rollout-horizon 4 \
+  --epochs 10 \
+  --batch-size 32 \
+  --lambda-rollout 0.25 0.5 \
+  --variants action_affine_warp_residual_full \
+  --device auto
+```
+
+Rollout-loss result:
+
+| model | one-step test | H=4 test | turning-heavy H=4 | strongest-turn H=4 | forward-slow | forward-fast |
+|---|---:|---:|---:|---:|---:|---:|
+| previous full warp-residual | 0.310842 | 0.407421 | 0.471021 | 0.493009 | 0.374295 | 0.424345 |
+| full lambda 0.25 | 0.311337 | 0.399164 | 0.462442 | 0.483864 | 0.367292 | 0.414607 |
+| full lambda 0.5 | 0.311814 | 0.397178 | 0.460591 | 0.482040 | 0.365266 | 0.413004 |
+
+Both rollout-loss runs passed the gate: H=4, turning-heavy, and strongest-turn
+improved while one-step NMSE degraded only slightly. `lambda_rollout=0.5` is the
+best current checkpoint.
+
+Offline goal-ranking sanity used:
+
+```text
+checkpoints/recon_latent_warp_rollout_loss/action_affine_warp_residual_full_lambda_0_5/best.pt
+```
+
+Primary ranking metric: final-step patchwise cosine distance to `z_{t+4}`.
+
+| split | top1 | random top1 | top2 | mean rank | random mean rank | pairwise | turning pairwise | minimum | strong |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| val | 0.219780 | 0.142857 | 0.596154 | 2.365385 | 4.0 | 0.772436 | 0.745833 | pass | fail |
+| test | 0.210616 | 0.142857 | 0.606164 | 2.400685 | 4.0 | 0.766553 | 0.736407 | pass | fail |
+
+Goal-ranking interpretation:
+
+- The true action sequence ranks better than random and beats corrupted
+  candidates pairwise more than 70% of the time.
+- Top-1 accuracy is above random but below the strong-pass target of 50%.
+- Turning-heavy ranking does not collapse.
+- Sequence-average patchwise cosine is much stronger than final-step-only
+  top-1, which suggests final-goal distance is useful but not yet decisive.
+- This is offline ranking only; it does not establish deployed planning ability.
+
+Current go/no-go:
+
+- Action-Warp-Residual with H=4 rollout loss is the strongest transition
+  backbone so far.
+- Minimum offline goal-ranking sanity passes, so a future CEM/MPC
+  candidate-ranking prototype can be considered.
+- Strong ranking has not passed, so the next prototype should remain explicitly
+  diagnostic and offline-first.
+- Do not implement CEM/MPC in this stage, and do not claim planning ability yet.

@@ -786,8 +786,27 @@ def choose_device(requested: str) -> str:
     if torch.cuda.is_available():
         return "cuda"
     if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
-        return "mps"
+        if mps_supports_grid_sample_backward():
+            return "mps"
+        print("device auto: MPS is available, but grid_sample backward is unsupported; using local CPU")
+        return "cpu"
     return "cpu"
+
+
+def mps_supports_grid_sample_backward() -> bool:
+    try:
+        import torch.nn.functional as F
+
+        x = torch.randn(1, 1, 4, 4, device="mps", requires_grad=True)
+        theta = torch.eye(2, 3, device="mps").unsqueeze(0)
+        grid = F.affine_grid(theta, size=x.shape, align_corners=False)
+        y = F.grid_sample(x, grid, mode="bilinear", padding_mode="border", align_corners=False)
+        y.sum().backward()
+        return True
+    except Exception as exc:
+        if "grid_sampler_2d_backward" in str(exc) or "not currently implemented for the MPS device" in str(exc):
+            return False
+        raise
 
 
 if __name__ == "__main__":

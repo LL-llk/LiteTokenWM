@@ -530,3 +530,94 @@ Proceed to H=4 multi-step training for `ActionAffineWarpResidual`, keeping
 If action remains weak under multi-step training, test target-offset or
 frameskip before increasing backbone size. If warp parameters become saturated
 or incoherent, revisit action/latent alignment. Do not proceed to CEM/MPC yet.
+
+## Rollout Loss And Ranking Update
+
+The Action-Warp-Residual result was reproduced exactly under the local
+`--device auto` path. Because MPS has `grid_sample` forward support but not
+`grid_sample` backward support in PyTorch 2.12.1, warp training selected local
+CPU. No remote server was used.
+
+Reproduced one-step-trained full Action-Warp-Residual:
+
+| metric | value |
+|---|---:|
+| one-step test NMSE | 0.310842 |
+| H=4 test NMSE | 0.407421 |
+| turning-heavy H=4 NMSE | 0.471021 |
+| strongest-turn H=4 NMSE | 0.493009 |
+
+Learned warp-parameter audit on the test split:
+
+| model | mean warp magnitude | saturation any % | corr(warp mag, abs dyaw) | turning-heavy - straight | residual/warp |
+|---|---:|---:|---:|---:|---:|
+| warp_only_dx_dyaw | 0.049164 | 0 | 0.906006 | 0.041533 | n/a |
+| warp_residual_dx_dyaw | 0.044975 | 0 | 0.847838 | 0.034967 | 0.711250 |
+| warp_residual_full | 0.048098 | 0 | 0.958734 | 0.051111 | 0.649717 |
+
+The affine parameter signs should not be read as direct physical signs because
+PyTorch `affine_grid` maps output coordinates to input coordinates. The useful
+finding is empirical: warp magnitude tracks turning magnitude, turning-heavy
+windows use larger warps than straight-low-turn windows, and no bounded
+parameter saturates. The full model also shows empirical `dy_local` coupling,
+mostly through `ty` or warp magnitude.
+
+Mixed H=4 rollout-loss training used:
+
+```text
+L = L_1step + lambda_rollout * mean_h L_rollout_h
+L terms = normalized_mse + cosine_distance
+```
+
+Results:
+
+| model | one-step test | H=4 test | turning-heavy H=4 | strongest-turn H=4 | forward-slow | forward-fast |
+|---|---:|---:|---:|---:|---:|---:|
+| previous full warp-residual | 0.310842 | 0.407421 | 0.471021 | 0.493009 | 0.374295 | 0.424345 |
+| full lambda 0.25 | 0.311337 | 0.399164 | 0.462442 | 0.483864 | 0.367292 | 0.414607 |
+| full lambda 0.5 | 0.311814 | 0.397178 | 0.460591 | 0.482040 | 0.365266 | 0.413004 |
+
+The rollout loss improved H=4 stability and turning-heavy/strongest-turn
+performance while only slightly worsening one-step NMSE. `lambda_rollout=0.5`
+is the best current lightweight transition checkpoint.
+
+Offline goal-ranking sanity used the `lambda_rollout=0.5` checkpoint and seven
+candidate action sequences: true, normalized-zero, shuffled within trajectory,
+shuffled from another trajectory, small perturbation, large perturbation, and
+reversed. The primary metric was final-step patchwise cosine distance to
+`z_{t+4}`.
+
+| split | top1 | random top1 | top2 | mean rank | pairwise | turning pairwise | minimum | strong |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| val | 0.219780 | 0.142857 | 0.596154 | 2.365385 | 0.772436 | 0.745833 | pass | fail |
+| test | 0.210616 | 0.142857 | 0.606164 | 2.400685 | 0.766553 | 0.736407 | pass | fail |
+
+Candidate mean final-step patchwise cosine distances on test:
+
+| candidate | distance |
+|---|---:|
+| true_sequence | 0.262995 |
+| zero_sequence | 0.285704 |
+| shuffled_within_trajectory | 0.291629 |
+| shuffled_from_other_trajectory | 0.297340 |
+| perturbed_sequence_small | 0.263956 |
+| perturbed_sequence_large | 0.276737 |
+| reversed_sequence | 0.263129 |
+
+Implications:
+
+- The true action sequence is usually closer than corrupted alternatives in
+  pairwise comparisons.
+- Top-1 accuracy is above random but not strong.
+- Ranking does not collapse on turning-heavy windows.
+- Sequence-average distances are stronger than final-step-only ranking, so
+  future goal scoring may need a sequence-aware or offset-aware distance.
+- Planning ability is not established by this result.
+
+Current design decision:
+
+The next step may be an offline CEM/MPC-style candidate-ranking prototype using
+the H=4 rollout-loss checkpoint, but it should be treated as a diagnostic
+ranking prototype, not a planner. If that prototype is weak, prioritize
+target-offset/frameskip, better DINO-space goal distance, or action/latent
+alignment audits before increasing model capacity.
