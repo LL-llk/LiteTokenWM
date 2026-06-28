@@ -4,6 +4,9 @@ This pipeline is for offline world-model pretraining diagnostics. It is not a
 final robot deployment stack and does not implement reconstruction, diffusion,
 video generation, or a dynamics model.
 
+`DWM` is an independent Git repository. The initial pipeline code was committed
+as `89f8ffa Initialize RECON DINOv2 latent pipeline`.
+
 ## Setup
 
 Use Python 3.10 or newer. Current `facebookresearch/dinov2` Torch Hub code uses
@@ -76,6 +79,9 @@ For reproducible full runs, pin the Torch Hub source with:
 The first run requires internet access to download Torch Hub code and weights.
 Torch Hub caches code under `~/.cache/torch/hub/` and weights under
 `~/.cache/torch/hub/checkpoints/`.
+
+The full validation run used `facebookresearch/dinov2:main`. This is a floating
+ref and should be replaced with a concrete commit hash for final experiments.
 
 Preprocessing:
 
@@ -162,3 +168,50 @@ python tools/recon/check_dino_latents.py \
 ```
 
 This writes `reports/recon_dinov2/check_summary.json`.
+
+## Full Validation
+
+Full validation was run on Apple Silicon (`arm64`, Apple M5 Pro) with:
+
+- Python: `/Users/linkailiu/Documents/GitHub/DWM/.venv/bin/python`, 3.12.13
+- torch: 2.12.1
+- torchvision: 0.27.1
+- numpy: 2.5.0
+- pillow/PIL: 12.2.0
+- tqdm: 4.68.3
+- MPS available/built: true/true
+- Encoder device: `mps`
+- DINOv2 repo/ref: `facebookresearch/dinov2:main`
+
+Full RECON audit:
+
+- Usable trajectories: 80
+- Usable frames: 5049
+- Continuous transitions: 4969
+- Skipped incomplete trajectories: 1
+- Split counts: train 64, val 8, test 8
+
+Full encoded latent dataset:
+
+- Encoded trajectories: 80
+- Encoded frames: 5049
+- Continuous transitions: 4969
+- Patch latent shape: `[T, 16, 16, 384]`, float16
+- Continuous action shape: `[T-1, 3]`, float32
+- Atomic auxiliary shape: `[T, 5]`, float32
+- Valid windows for `history_len=1`, `horizon=4`: 4729
+- Output disk size: 953M
+
+Every shard satisfied:
+
+```text
+len(patch_latents) == len(actions_continuous) + 1
+```
+
+Remaining risks:
+
+- No timestamps are present, so sensor/action synchronization cannot be
+  independently verified.
+- Continuous actions are pose-derived pseudo-actions, not raw controls.
+- `facebookresearch/dinov2:main` is floating unless replaced by a commit hash.
+- Splits are seeded trajectory-level splits, not official RECON splits.
