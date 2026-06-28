@@ -328,3 +328,57 @@ Recommended next diagnostic:
 Proceed to an Action-Warp-Residual diagnostic, or revisit action/latent
 alignment and rollout loss before increasing generic model capacity. Do not
 advance to CEM/MPC candidate ranking and do not claim planning ability.
+
+## Sanity Audit After 3x3 Failure
+
+The failed `ActionFiLM3x3Lite` gates were followed by a targeted sanity audit.
+No obvious implementation bug was found.
+
+Checked:
+
+- no-action 3x3 control has no action path
+- action 3x3 variants receive the intended selected action dimensions
+- `dx_dyaw = [dx_local, dyaw]`
+- `full = [dx_local, dy_local, dyaw]`
+- train-split normalizers are fit only on the selected train action dimensions
+- tensors are channel-first `[B, 384, 16, 16]` at model input/output
+- depthwise `3x3` uses `groups=hidden_dim` and `padding=1`
+- pointwise `1x1` follows the depthwise convolution
+- GroupNorm is used instead of BatchNorm
+- final projection outputs 384 channels and is zero-initialized
+- residual output is `z_pred = z_t + alpha * delta_z_pred`
+- `alpha` starts at `0.1`
+- FiLM gamma/beta are produced as `2 * hidden_dim`, split correctly, and
+  broadcast over spatial dimensions
+- FiLM is applied after GroupNorm in the spatial block
+- untrained models start exactly as identity on an audited batch
+- H=4 rollout is recursive and uses the aligned action sequence
+
+Initialization audit summary:
+
+| model | params | alpha | initial `||z_pred-z_t||` | `MSE(z_pred,z_t)` |
+|---|---:|---:|---:|---:|
+| no_action_3x3 | 84865 | 0.1 | 0 | 0 |
+| action_film_3x3_dx_dyaw | 103777 | 0.1 | 0 | 0 |
+| action_film_3x3_full | 103873 | 0.1 | 0 | 0 |
+
+Training interpretation:
+
+- 3x3 models were trained only with one-step loss.
+- H=4 rollout was recursive evaluation only.
+- There is no multi-step rollout loss or scheduled sampling.
+- Validation NMSE was still improving at epoch 10.
+- One-step prediction improved, but recursive H=4 did not beat the Conv1x1
+  gates, especially for turning-heavy rollout.
+
+Conclusion:
+
+The 3x3 result is more likely hypothesis/training-objective related than caused
+by an implementation bug. Reasonable next diagnostics are:
+
+1. Action-Warp-Residual, because turning may require action-structured spatial
+   displacement rather than generic local convolution.
+2. H=4 multi-step rollout loss, because one-step training may not control
+   compounding error.
+3. A focused action/latent alignment and loss audit if those diagnostics also
+   fail.

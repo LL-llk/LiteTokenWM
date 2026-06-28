@@ -310,6 +310,64 @@ Proceed to an Action-Warp-Residual diagnostic or revisit action/latent alignment
 and rollout loss before increasing generic backbone capacity. Do not move to CEM
 or MPC yet.
 
+## ActionFiLM3x3Lite Sanity Audit
+
+The 3x3 implementation and reports were audited after the failed Conv1x1
+comparison gates. The audit checked model wiring, initialization, FiLM behavior,
+action-dimension selection, train-split action normalization, recursive rollout
+alignment, subset thresholds, and training curves.
+
+Initialization audit command:
+
+```bash
+PYTHONPATH=src .venv/bin/python tools/recon/audit_3x3_sanity.py \
+  --latent-root data/processed/recon_dinov2_vits14_224 \
+  --batch-size 8 \
+  --device auto
+```
+
+Findings:
+
+- `NoAction3x3ResidualBaseline` has no action path.
+- `ActionFiLM3x3Lite` uses selected normalized action dimensions.
+- `dx_dyaw` maps to `[dx_local, dyaw]`; `full` maps to
+  `[dx_local, dy_local, dyaw]`.
+- Action normalization is fit only on selected train-split dimensions.
+- Both 3x3 models use GroupNorm, depthwise `3x3` with `groups=hidden_dim`,
+  pointwise `1x1`, and residual `z_pred = z_t + alpha * delta_z_pred`.
+- The final residual projection is zero-initialized.
+- `alpha` is learnable and initialized to `0.1`.
+- FiLM gamma/beta start at zero residual offsets, so FiLM begins as identity:
+  `h * (1 + 0) + 0`.
+- Initial untrained predictions are exactly identity on the audited batch:
+  `MSE(z_pred, z_t) = 0`.
+
+Rollout/evaluation audit:
+
+- H=4 rollout is recursive: predictions are fed back as the next latent input.
+- The action sequence is aligned as `a_t, a_{t+1}, a_{t+2}, a_{t+3}`.
+- Targets align to `z_{t+1:t+5}`.
+- Conv1x1 and 3x3 diagnostics use the same cached window definitions.
+- Turning/forward subsets are applied per evaluated transition; for H=4 this
+  means flattened predicted steps are grouped by their own action timestep.
+- Strongest-turn test subset has enough samples: 238 evaluated H=4 steps.
+
+Training-curve interpretation:
+
+- The 3x3 models were trained with one-step loss only.
+- H=4 was evaluated recursively only.
+- There is no multi-step rollout loss and no scheduled sampling.
+- Validation NMSE was still improving at epoch 10 for all 3x3 models, so the run
+  does not show obvious overfit.
+- One-step improved substantially over NoAction3x3, while recursive H=4 still
+  failed the Conv1x1 gates, consistent with compounding-error/exposure-bias risk
+  or with the local-3x3 hypothesis being insufficient.
+
+No implementation bug was found. The current interpretation is that
+`ActionFiLM3x3Lite` failed the main gates because the hypothesis was too weak for
+turning-heavy H=4 rollout, not because of an obvious initialization, FiLM,
+action-selection, or rollout-alignment bug.
+
 Open questions:
 
 - Are the positions/yaw global map poses, odometry poses, or postprocessed
