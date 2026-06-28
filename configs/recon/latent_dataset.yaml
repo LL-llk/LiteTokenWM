@@ -1,0 +1,17 @@
+latent_root: data/processed/recon_dinov2_vits14_224
+split: train
+history_len: 1
+horizon: 4
+stride: 1
+channels_first: true
+include_goal: false
+goal_min_offset: null
+action_mode: continuous
+returned_tensors:
+  z_history: [K, C, H_patch, W_patch]
+  actions: [H, action_dim]
+  z_future: [H, C, H_patch, W_patch]
+alignment:
+  history_ends_at: z_t
+  actions: actions_continuous[t:t+H]
+  future: z[t+1:t+H+1]

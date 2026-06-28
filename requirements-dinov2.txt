@@ -1,0 +1,10 @@
+# Official stable PyPI wheels support Apple Silicon MPS on macOS.
+# Use Python 3.10+ because current facebookresearch/dinov2 Torch Hub code uses
+# PEP 604 type-union syntax, which fails on Python 3.9.
+torch>=2.2
+torchvision>=0.17
+
+# Runtime/data dependencies used by the RECON audit, encoder, and checker.
+numpy>=1.24
+pillow>=10
+tqdm>=4.66
