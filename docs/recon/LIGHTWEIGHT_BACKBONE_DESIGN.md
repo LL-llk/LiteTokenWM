@@ -1,0 +1,255 @@
+# Lightweight Backbone Design
+
+This document plans the next small action-conditioned latent dynamics models for
+the validated RECON DINOv2-S/14 patch-latent dataset. It does not claim that the
+current system can plan yet, and it does not introduce reconstruction,
+diffusion, CEM, or MPC.
+
+Validated latent root:
+
+```text
+data/processed/recon_dinov2_vits14_224
+```
+
+Current data contract:
+
+- `patch_latents`: `[T, 16, 16, 384]` float16, stored NHWC
+- `actions_continuous`: `[T - 1, 3]` float32
+- primary action: `a_t = [dx_local, dy_local, dyaw]`
+- `actions_atomic_onehot`: `[T, 5]` float32, auxiliary metadata only
+- transition alignment: `z_t, a_t -> z_{t+1}`
+
+## Conceptual Grounding
+
+The backbone plan follows a feature-space prediction direction rather than a
+pixel-generation direction.
+
+- DINO showed that self-supervised ViT features can expose spatial/semantic
+  structure, including emergent segmentation-like information in patch-token
+  features.
+- DINOv2 extended this direction into robust frozen visual features that transfer
+  to image-level and dense/pixel-level tasks.
+- MSN is relevant because it uses joint-embedding learning with masked views
+  while avoiding direct pixel or token reconstruction as the objective.
+- I-JEPA and V-JEPA are relevant because they frame representation-space
+  prediction as a non-generative way to learn or use visual world structure.
+
+These papers support the choice to model transitions in DINO feature space, but
+they do not prove that RECON navigation planning will work. That still has to be
+validated locally.
+
+References:
+
+- DINO, "Emerging Properties in Self-Supervised Vision Transformers":
+  <https://arxiv.org/abs/2104.14294>
+- DINOv2, "Learning Robust Visual Features without Supervision":
+  <https://arxiv.org/abs/2304.07193>
+- MSN, "Masked Siamese Networks for Label-Efficient Learning":
+  <https://arxiv.org/abs/2204.07141>
+- I-JEPA, "Self-Supervised Learning from Images with a Joint-Embedding
+  Predictive Architecture": <https://arxiv.org/abs/2301.08243>
+- V-JEPA, "Revisiting Feature Prediction for Learning Visual Representations
+  from Video": <https://arxiv.org/abs/2404.08471>
+
+## What The DINO Latent Represents
+
+Each frame is represented as a `16 x 16` grid of patch tokens with 384 channels.
+For the current `224 x 224` encoder input, each token corresponds to a DINOv2
+patch location. This is best treated as a spatial semantic/geometric feature map:
+local patch tokens preserve image layout, while channels encode learned visual
+features from the frozen DINOv2 encoder.
+
+It is not a reversible image latent. It is also not an explicit depth map,
+occupancy grid, metric map, or dynamics state. Any downstream planner that scores
+trajectories in this space must prove that DINO-space distances correlate with
+navigation progress before using them as control objectives.
+
+The latest local reading found:
+
+- 80 shards, 5049 frames, 4969 transitions
+- 0 bad latent shards
+- 0 NaN/Inf latent values
+- trajectory length min/mean/median/max: 7 / 63.1 / 44 / 269 frames
+- one-step windows: train 3973, val 388, test 608
+- H=4 windows: train 3781, val 364, test 584
+- global latent mean/std: 0.0366 / 2.4378
+- frame latent L2 norm mean/std: 764.33 / 11.16
+- transition cosine similarity mean/std: 0.7881 / 0.0926
+
+## Why Latent Dynamics Is Plausible
+
+The first minimal baseline already beat identity:
+
+- one-step validation normalized MSE improvement: about 20.2%
+- one-step test normalized MSE improvement: about 19.8%
+- H=4 validation rollout normalized MSE improvement: about 21.0%
+- H=4 test rollout normalized MSE improvement: about 21.7%
+
+That result is important because identity is a strong baseline for temporally
+smooth DINO latents. A model that predicts a residual `delta_z` is better matched
+to this setting than a model that predicts the full next state from scratch:
+
+```text
+z_pred = z_t + delta_z_pred
+```
+
+The deeper latent reading also found action-latent signal:
+
+- `corr(dx_local, ||delta_z||) = 0.7858`
+- `corr(dy_local, ||delta_z||) = -0.0394`
+- `corr(dyaw, ||delta_z||) = -0.0449`
+- `corr(abs(dyaw), ||delta_z||) = 0.6083`
+- straight-heavy transitions have lower mean delta norm than turning-heavy
+  transitions
+- fast-forward transitions have higher mean delta norm than slow-forward
+  transitions
+
+Signed `dyaw` has weak correlation with delta magnitude because left and right
+turns can produce similar-magnitude feature changes with opposite signs. The
+model should still receive signed `dyaw`, but evaluation must include
+turning-heavy subsets and action-dimension ablations.
+
+## What Must Still Be Proven
+
+Before any planning claim:
+
+- an action-conditioned model must beat a no-action model
+- signed `dyaw` must matter on turning-heavy transitions
+- recursive rollout error must degrade smoothly with horizon
+- goal scoring in DINO space must correlate with real navigation progress
+- candidate trajectory scoring must rank real future action sequences above
+  perturbed or mismatched sequences
+
+The current baseline proves only that a small action-conditioned residual model
+contains predictive signal over identity under local one-step and H=4 metrics.
+
+## Candidate 0: NoActionResidualCNN
+
+Purpose: ablation.
+
+Input:
+
+```text
+z_t: [384, 16, 16]
+```
+
+Architecture:
+
+- `1x1 Conv2d 384 -> 96`
+- GroupNorm + SiLU
+- depthwise separable `3x3` spatial block
+- `1x1 Conv2d 96 -> 384`
+- residual output: `z_pred = z_t + alpha * delta_z_pred`
+
+This model receives no action. If it is close to the action-conditioned model,
+the action pathway is not doing enough.
+
+## Candidate 1: ActionFiLM3x3Lite
+
+This is the recommended next backbone.
+
+Input:
+
+```text
+z_t: [384, 16, 16]
+a_t: [3]
+```
+
+Architecture:
+
+```text
+1x1 Conv2d 384 -> 96
+GroupNorm + SiLU
+Action MLP normalized action -> FiLM gamma/beta
+Depthwise separable 3x3 spatial block
+1x1 Conv2d 96 -> 96
+GroupNorm + FiLM + SiLU
+1x1 Conv2d 96 -> 384
+z_pred = z_t + alpha * delta_z_pred
+```
+
+Implementation notes:
+
+- keep `hidden_dim = 96` by default
+- use GroupNorm rather than BatchNorm because trajectories and batches are small
+- use depthwise separable `3x3` to add local spatial mixing cheaply
+- zero-initialize the final projection so training starts near identity
+- initialize `alpha` small or learn it from a small positive value
+- keep the parameter budget around 100k-300k
+
+Why this is lightweight:
+
+- DINOv2 is frozen
+- the model operates on `16 x 16` feature maps, not pixels
+- spatial mixing is local and depthwise separable
+- action conditioning is a small FiLM MLP
+- the model predicts a residual delta rather than a full feature map from
+  scratch
+
+## Candidate 2: TokenMixerLite
+
+Optional later candidate.
+
+Input:
+
+```text
+256 tokens x 384 channels
+```
+
+Architecture sketch:
+
+- flatten `16 x 16` patches to 256 tokens
+- linear projection `384 -> 96`
+- small MLP-Mixer or local attention block
+- action token or FiLM conditioning
+- projection back to 384 channels
+- residual output
+
+This has higher risk with only 80 trajectories because it has fewer spatial
+inductive biases than a CNN and may overfit patch-token relationships.
+
+## Losses And Metrics
+
+Training losses:
+
+- one-step MSE
+- one-step normalized MSE
+- cosine distance
+- delta MSE, comparing `delta_z_pred` to `z_{t+1} - z_t`
+
+Evaluation metrics:
+
+- one-step validation/test NMSE
+- one-step validation/test cosine distance
+- H=4 recursive rollout NMSE
+- H=4 recursive rollout cosine distance
+- turning-heavy subset NMSE
+- no-action ablation gap
+- dx-only vs dyaw-only vs dx+dyaw ablation
+- continuous-action vs atomic-only ablation
+
+Subset definitions should come from train-split or audit thresholds, then be
+applied consistently to val/test.
+
+## Recommended Experiment Order
+
+1. Run the no-action ablation.
+2. Run action-dimension ablations: dx-only, dyaw-only, dx+dyaw, full action.
+3. Train `ActionFiLM3x3Lite` one-step.
+4. Add H=4 rollout training only if one-step and recursive H=4 metrics justify
+   it.
+5. Run goal latent scoring sanity checks using real future goals and perturbed
+   candidate trajectories.
+6. Only after those pass, test CEM/MPC-style candidate ranking in latent space.
+
+## Stop Criteria
+
+Do not increase model capacity if:
+
+- no-action is within a small margin of action-conditioned performance
+- turning-heavy transitions do not benefit from `dyaw`
+- H=4 rollout is unstable or worse than identity
+- goal-distance ranking fails on real future windows
+
+In those cases, revisit action normalization, loss weighting, action/latent
+alignment, or goal-distance definitions before building a planner.

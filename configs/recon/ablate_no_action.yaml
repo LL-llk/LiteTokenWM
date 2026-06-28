@@ -1,0 +1,52 @@
+experiment_name: recon_no_action_residual_cnn
+purpose: no-action ablation for DINOv2 latent dynamics
+latent_root: data/processed/recon_dinov2_vits14_224
+
+data:
+  history_len: 1
+  horizon: 1
+  action_mode: continuous
+  channels_first: true
+  splits:
+    train: train
+    validation: val
+    test: test
+
+model:
+  name: NoActionResidualCNN
+  input_channels: 384
+  hidden_dim: 96
+  spatial_block: depthwise_separable_3x3
+  conditioning: none
+  residual_prediction: true
+  final_projection_zero_init: true
+
+loss:
+  terms:
+    normalized_mse: 1.0
+    cosine_distance: 1.0
+    delta_mse: 0.25
+
+training:
+  epochs: 20
+  batch_size: 32
+  optimizer: adamw
+  lr: 0.001
+  weight_decay: 0.0001
+  seed: 17
+  device: auto
+  checkpoint_dir: checkpoints/recon_latent_backbones/no_action_residual_cnn
+
+metrics:
+  - one_step_normalized_mse
+  - one_step_cosine_distance
+  - h4_recursive_rollout_normalized_mse
+  - h4_recursive_rollout_cosine_distance
+  - identity_gap
+  - action_conditioned_gap
+
+stopping_criteria:
+  selection_metric: val_one_step_normalized_mse
+  patience_epochs: 5
+  fail_if_close_to_action_conditioned_model: true
+  note: If this is close to the action-conditioned baseline, action conditioning is not yet doing enough.

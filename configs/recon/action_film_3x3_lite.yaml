@@ -1,0 +1,78 @@
+experiment_name: recon_action_film_3x3_lite
+purpose: first lightweight spatial action-conditioned DINOv2 latent dynamics backbone
+latent_root: data/processed/recon_dinov2_vits14_224
+
+data:
+  history_len: 1
+  horizon: 1
+  action_mode: continuous
+  channels_first: true
+  splits:
+    train: train
+    validation: val
+    test: test
+
+action_normalization:
+  fit_split: train
+  standardize: true
+  clipping: false
+  dimensions: [dx_local, dy_local, dyaw]
+
+model:
+  name: ActionFiLM3x3Lite
+  input_channels: 384
+  hidden_dim: 96
+  action_dim: 3
+  norm: group_norm
+  activation: silu
+  spatial_block: depthwise_separable_3x3
+  film_conditioning:
+    source: normalized_continuous_action
+    apply_after_spatial_block: true
+  residual_prediction: true
+  residual_scale:
+    type: learnable_alpha
+    init: 0.1
+  final_projection_zero_init: true
+  target_parameter_budget: 100k-300k
+
+loss:
+  terms:
+    normalized_mse: 1.0
+    cosine_distance: 1.0
+    delta_mse: 0.25
+
+training:
+  epochs: 20
+  batch_size: 32
+  optimizer: adamw
+  lr: 0.001
+  weight_decay: 0.0001
+  seed: 17
+  device: auto
+  checkpoint_dir: checkpoints/recon_latent_backbones/action_film_3x3_lite
+
+metrics:
+  - one_step_normalized_mse
+  - one_step_cosine_distance
+  - h4_recursive_rollout_normalized_mse
+  - h4_recursive_rollout_cosine_distance
+  - turning_heavy_subset_normalized_mse
+  - forward_fast_subset_normalized_mse
+  - no_action_ablation_gap
+  - dx_only_ablation_gap
+  - dx_dyaw_ablation_gap
+
+stopping_criteria:
+  selection_metric: val_one_step_normalized_mse
+  patience_epochs: 5
+  pass_conditions:
+    - Beats identity on val and test one-step metrics.
+    - Beats NoActionResidualCNN by a meaningful margin.
+    - H=4 recursive rollout remains stable relative to identity.
+    - Turning-heavy subset benefits from signed dyaw conditioning.
+
+next_if_passes:
+  - Try H=4 rollout training.
+  - Add goal latent scoring sanity checks.
+  - Delay CEM/MPC candidate ranking until goal scoring passes.
