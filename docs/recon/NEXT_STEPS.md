@@ -207,8 +207,10 @@ Criteria for moving beyond this baseline:
 Recommended branches from here:
 
 - Done: `ActionFiLM3x3Lite` was tested as a lightweight spatial diagnostic.
-- The next diagnostic should be an action-warp-residual model or a direct review
-  of action/latent alignment and loss, not a larger generic backbone.
+- Done: `Action-Warp-Residual` was tested as an action-induced feature-warp
+  diagnostic.
+- The next diagnostic should be H=4 multi-step rollout training for the
+  lightweight warp-residual family, not a larger generic backbone.
 - If one-step fails, revisit action normalization, latent loss, and action/latent
   alignment before increasing model capacity.
 
@@ -382,3 +384,180 @@ Not in scope yet:
 - CEM/MPC planner implementation.
 - Image reconstruction or video generation.
 - Deployment-time perception/control integration.
+
+## Action-Warp-Residual Diagnostic
+
+Why this was tested:
+
+- Conv1x1 FiLM proved that action signal exists in frozen DINOv2 patch latents,
+  but the H=4 turning-heavy gain was small.
+- Fixed local `3x3` mixing improved over its no-action 3x3 control but failed
+  to beat the earlier Conv1x1 gates.
+- The remaining hypothesis was that egomotion should induce spatial feature
+  displacement, not just generic local convolution.
+
+Conceptual grounding:
+
+- Spatial Transformer Networks motivate differentiable feature warping.
+- Action-conditioned video prediction and visual foresight motivate the idea
+  that actions can induce visual motion.
+- DINO-WM-style feature prediction motivates predicting frozen patch features
+  rather than pixels.
+- FiLM remains a lightweight action-conditioning mechanism for residual
+  correction after the warp.
+
+Important limitations:
+
+- DINO patch latents are not pixels, depth, occupancy, or a reversible image
+  latent.
+- A bounded affine warp is a diagnostic inductive bias, not an exact camera
+  model.
+- The continuous actions are pose-derived pseudo-actions, not raw controls.
+- This run still used one-step training only, so H=4 rollout can still suffer
+  exposure bias.
+
+MPS note:
+
+- `affine_grid` and `grid_sample` forward passed on local MPS.
+- PyTorch 2.12.1 on this machine does not implement
+  `aten::grid_sampler_2d_backward` for MPS, so training used local CPU.
+- No remote server, CUDA assumption, or DINOv2 re-encoding was used.
+
+Latent warp-fit analysis:
+
+| diagnostic | value |
+|---|---:|
+| processed transitions | 4969 |
+| metadata frames | 5049 |
+| metadata transitions | 4969 |
+| NaN/Inf values | 0 / 0 |
+| nonzero best integer shift fraction | 0.301268 |
+| mean best-minus-zero patch cosine | 0.010091 |
+| mean best shift magnitude | 0.352037 |
+| turning-heavy nonzero shift fraction | 0.642800 |
+| straight-low-turn nonzero shift fraction | 0.127565 |
+
+The simple spatial-warp hypothesis looked plausible but not proven: small
+integer shifts improved patch-token alignment, and turning-heavy transitions had
+larger shift structure than straight-low-turn transitions.
+
+Initialization sanity:
+
+| model | params | theta identity | `MSE(z_pred,z_t)` | initial `MSE(z_pred,z_next)` |
+|---|---:|---:|---:|---:|
+| action_affine_warp_only_dx_dyaw | 452 | true | 1.837e-12 | 2.463341 |
+| action_affine_warp_residual_dx_dyaw | 93765 | true | 1.837e-12 | 2.463341 |
+| action_affine_warp_residual_full | 93925 | true | 1.837e-12 | 2.463341 |
+| no_action_warp_residual_control | 74401 | true | 0 | 2.463342 |
+
+The tiny nonzero identity-warp MSE is numerical interpolation tolerance from
+`grid_sample`; the audited models started effectively at identity.
+
+Training command:
+
+```bash
+PYTHONPATH=src .venv/bin/python tools/recon/run_latent_warp_diagnostic.py \
+  --latent-root data/processed/recon_dinov2_vits14_224 \
+  --history-len 1 \
+  --rollout-horizon 4 \
+  --epochs 10 \
+  --batch-size 32 \
+  --device cpu
+```
+
+One-step normalized MSE:
+
+| model | val | test | test MSE | test cosine |
+|---|---:|---:|---:|---:|
+| identity | 0.424515 | 0.427939 | 2.536371 | 0.214049 |
+| no_action_warp_residual_control | 0.350843 | 0.356484 | 2.112929 | 0.192674 |
+| action_affine_warp_only_dx_dyaw | 0.332141 | 0.336171 | 1.991703 | 0.180709 |
+| action_affine_warp_residual_dx_dyaw | 0.315800 | 0.319457 | 1.893263 | 0.175181 |
+| action_affine_warp_residual_full | 0.306057 | 0.310842 | 1.841770 | 0.169460 |
+
+H=4 rollout normalized MSE:
+
+| model | val | test |
+|---|---:|---:|
+| identity | 0.573443 | 0.577635 |
+| no_action_warp_residual_control | 0.454647 | 0.462999 |
+| action_affine_warp_only_dx_dyaw | 0.442003 | 0.443065 |
+| action_affine_warp_residual_dx_dyaw | 0.417755 | 0.423092 |
+| action_affine_warp_residual_full | 0.402270 | 0.407421 |
+
+Baseline H=4 references:
+
+| baseline | H=4 test NMSE | turning-heavy H=4 NMSE |
+|---|---:|---:|
+| no_action Conv1x1 | 0.456097 | 0.521729 |
+| dx_dyaw Conv1x1 | 0.450172 | 0.521957 |
+| full Conv1x1 | 0.449780 | 0.521237 |
+| no_action 3x3 | 0.470633 | 0.550314 |
+| action 3x3 dx_dyaw | 0.457191 | 0.537467 |
+| action 3x3 full | 0.458952 | 0.540132 |
+
+Subset H=4 test normalized MSE:
+
+| model | turning-heavy | strongest-turn | forward-slow | forward-fast |
+|---|---:|---:|---:|---:|
+| identity | 0.695034 | 0.720741 | 0.525520 | 0.603858 |
+| no_action_warp_residual_control | 0.533032 | 0.558089 | 0.433289 | 0.478394 |
+| action_affine_warp_only_dx_dyaw | 0.519206 | 0.537389 | 0.404339 | 0.463608 |
+| action_affine_warp_residual_dx_dyaw | 0.488184 | 0.511764 | 0.387465 | 0.441558 |
+| action_affine_warp_residual_full | 0.471021 | 0.493009 | 0.374295 | 0.424345 |
+
+Warp diagnostics on test:
+
+| model | mean tx | mean ty | mean warp mag | saturation any % | residual/warp norm |
+|---|---:|---:|---:|---:|---:|
+| no_action_warp_residual_control | 0 | 0 | 0 | 0 | n/a |
+| action_affine_warp_only_dx_dyaw | 0.005056 | 0.026045 | 0.049164 | 0 | n/a |
+| action_affine_warp_residual_dx_dyaw | 0.031653 | 0.028990 | 0.044975 | 0 | 0.711250 |
+| action_affine_warp_residual_full | 0.004515 | 0.022525 | 0.048098 | 0 | 0.649717 |
+
+Efficiency on local CPU:
+
+| model | params | ms / forward |
+|---|---:|---:|
+| identity | 0 | 0.0007 |
+| no_action_warp_residual_control | 74401 | 11.1069 |
+| action_affine_warp_only_dx_dyaw | 452 | 3.3865 |
+| action_affine_warp_residual_dx_dyaw | 93765 | 15.9188 |
+| action_affine_warp_residual_full | 93925 | 14.3738 |
+
+Critical gates:
+
+| gate | dx_dyaw residual | full residual |
+|---|---:|---:|
+| H=4 test beats full Conv1x1 `0.449780` | pass | pass |
+| turning-heavy H=4 beats full Conv1x1 `0.521237` | pass | pass |
+| strongest-turn H=4 beats action 3x3 dx_dyaw `0.570012` | pass | pass |
+| beats no-action warp control H=4 | pass | pass |
+| beats no-action warp control turning H=4 | pass | pass |
+| strong pass: turning `<= 0.510` and overall `<= 0.445` | pass | pass |
+| heavy warp-parameter saturation | no | no |
+
+Interpretation:
+
+- Action-induced warp helped. Warp-only already beat no-action controls and the
+  prior Conv1x1/3x3 H=4 gates.
+- Warp-residual improved beyond warp-only, so the residual correction is useful,
+  but it did not erase the warp signal: residual/warp norm stayed below 1 on
+  the test split.
+- Full action outperformed `dx_dyaw` in this run, so `dy_local` was not harmful
+  in the warp-residual parameterization.
+- The turning-heavy and strongest-turn H=4 failure modes improved materially.
+- This is still a transition-model diagnostic, not a planner.
+
+Exact next decision:
+
+1. Proceed to H=4 multi-step rollout training for the lightweight
+   Action-Warp-Residual model.
+2. Keep `dx_dyaw` as the prioritized action setting and `full` as a secondary
+   comparison, even though full won this diagnostic.
+3. If multi-step training weakens the action signal, test target-offset or
+   frameskip before increasing backbone size.
+4. If learned warp parameters become incoherent or saturated, revisit
+   action/latent alignment.
+5. Only later consider DINO-WM-lite or an Action-AdaLN transformer.
+6. Do not proceed to CEM/MPC yet.

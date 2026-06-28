@@ -13,11 +13,14 @@ from .actions import (
 )
 from .dataset import ReconDinoLatentDataset
 from .models import (
+    ActionAffineWarpOnly,
+    ActionAffineWarpResidual,
     ActionFiLM3x3Lite,
     Conv1x1FiLMResidualBaseline,
     IdentityBaseline,
     NoAction3x3ResidualBaseline,
     NoActionResidualBaseline,
+    NoActionWarpResidualControl,
     count_parameters,
 )
 
@@ -25,11 +28,14 @@ __all__ = [
     "ACTION_DIM_PRESETS",
     "CONTINUOUS_ACTION_NAMES",
     "ActionNormalizer",
+    "ActionAffineWarpOnly",
+    "ActionAffineWarpResidual",
     "ActionFiLM3x3Lite",
     "Conv1x1FiLMResidualBaseline",
     "IdentityBaseline",
     "NoAction3x3ResidualBaseline",
     "NoActionResidualBaseline",
+    "NoActionWarpResidualControl",
     "ReconDinoLatentDataset",
     "action_dim_indices",
     "action_dim_names",

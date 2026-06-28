@@ -265,12 +265,13 @@ applied consistently to val/test.
 1. Done: run the no-action ablation.
 2. Done: run action-dimension ablations: dx-only, dy-only, dyaw-only, dx+dyaw,
    full action.
-3. Train `ActionFiLM3x3Lite` one-step.
-4. Add H=4 rollout training only if one-step and recursive H=4 metrics justify
-   it.
-5. Run goal latent scoring sanity checks using real future goals and perturbed
+3. Done: train and audit `ActionFiLM3x3Lite` one-step.
+4. Done: train and audit the Action-Warp-Residual diagnostic.
+5. Next: add H=4 multi-step rollout training to the lightweight
+   Action-Warp-Residual family.
+6. Run goal latent scoring sanity checks using real future goals and perturbed
    candidate trajectories.
-6. Only after those pass, test CEM/MPC-style candidate ranking in latent space.
+7. Only after those pass, test CEM/MPC-style candidate ranking in latent space.
 
 ## Stop Criteria
 
@@ -325,8 +326,7 @@ missing local convolutional capacity.
 
 Recommended next diagnostic:
 
-Proceed to an Action-Warp-Residual diagnostic, or revisit action/latent
-alignment and rollout loss before increasing generic model capacity. Do not
+This has now been completed as the Action-Warp-Residual diagnostic below. Do not
 advance to CEM/MPC candidate ranking and do not claim planning ability.
 
 ## Sanity Audit After 3x3 Failure
@@ -377,8 +377,156 @@ The 3x3 result is more likely hypothesis/training-objective related than caused
 by an implementation bug. Reasonable next diagnostics are:
 
 1. Action-Warp-Residual, because turning may require action-structured spatial
-   displacement rather than generic local convolution.
+   displacement rather than generic local convolution. This diagnostic has now
+   passed the main gates.
 2. H=4 multi-step rollout loss, because one-step training may not control
-   compounding error.
+   compounding error. This is the next recommended step.
 3. A focused action/latent alignment and loss audit if those diagnostics also
    fail.
+
+## Action-Warp-Residual Diagnostic
+
+The Action-Warp-Residual diagnostic tested whether egomotion is better modeled
+as an action-induced spatial warp of the frozen DINOv2 patch-latent map than as
+fixed local convolution.
+
+The model family is intentionally small:
+
+- `ActionAffineWarpOnly`: normalized action predicts bounded SIM(2)-style
+  affine parameters: rotation, isotropic log-scale, `tx`, `ty`.
+- `NoActionWarpResidualControl`: identity warp plus lightweight `1x1` residual
+  correction with no action path.
+- `ActionAffineWarpResidual`: action-induced affine warp plus `1x1` FiLM
+  residual correction.
+
+In PyTorch, `affine_grid` maps output coordinates to input coordinates, so the
+model does not hard-code physical sign assumptions. The signs are learned from
+data.
+
+Why this diagnostic followed the 3x3 run:
+
+- Conv1x1 FiLM proved the transition is learnable and action has modest signal.
+- `dx_local` carried broad gain, while signed `dyaw` helped one-step
+  turning-heavy transitions.
+- Fixed local 3x3 mixing did not convert that turn signal into better H=4
+  turning-heavy rollout.
+- A feature warp tests a more structured spatial-displacement hypothesis without
+  adding attention, reconstruction, dense flow, or a large backbone.
+
+Conceptual grounding:
+
+- Spatial Transformer Networks: differentiable feature warping.
+- Action-conditioned video prediction and visual foresight: actions can induce
+  visual motion.
+- DINO-WM-style feature prediction: predict DINO patch features rather than
+  pixels.
+- FiLM: lightweight action conditioning for residual correction.
+
+Limitations:
+
+- DINO latents are not pixels, depth, or occupancy maps.
+- The affine warp is not a physically exact camera model.
+- Pose-derived actions are pseudo-actions, not raw controls.
+- The run used one-step training only, so recursive H=4 rollout can still have
+  exposure bias.
+
+Local execution note:
+
+- MPS forward for `affine_grid` and `grid_sample` passed.
+- MPS backward failed because PyTorch 2.12.1 does not implement
+  `aten::grid_sampler_2d_backward` on MPS.
+- The diagnostic therefore trained locally on CPU with batch size 32 and did
+  not use a remote server.
+
+Pre-model latent warp-fit check:
+
+| diagnostic | value |
+|---|---:|
+| processed transitions | 4969 |
+| nonzero best integer shift fraction | 0.301268 |
+| mean best-minus-zero patch cosine | 0.010091 |
+| mean best shift magnitude | 0.352037 |
+| turning-heavy nonzero shift fraction | 0.642800 |
+| straight-low-turn nonzero shift fraction | 0.127565 |
+
+This supports the warp hypothesis as a diagnostic inductive bias but does not
+prove physical camera geometry.
+
+Initialization sanity:
+
+| model | params | theta identity | `MSE(z_pred,z_t)` |
+|---|---:|---:|---:|
+| action_affine_warp_only_dx_dyaw | 452 | true | 1.837e-12 |
+| action_affine_warp_residual_dx_dyaw | 93765 | true | 1.837e-12 |
+| action_affine_warp_residual_full | 93925 | true | 1.837e-12 |
+| no_action_warp_residual_control | 74401 | true | 0 |
+
+One-step normalized MSE:
+
+| model | val | test | test MSE | test cosine |
+|---|---:|---:|---:|---:|
+| identity | 0.424515 | 0.427939 | 2.536371 | 0.214049 |
+| no_action_warp_residual_control | 0.350843 | 0.356484 | 2.112929 | 0.192674 |
+| action_affine_warp_only_dx_dyaw | 0.332141 | 0.336171 | 1.991703 | 0.180709 |
+| action_affine_warp_residual_dx_dyaw | 0.315800 | 0.319457 | 1.893263 | 0.175181 |
+| action_affine_warp_residual_full | 0.306057 | 0.310842 | 1.841770 | 0.169460 |
+
+H=4 rollout normalized MSE:
+
+| model | val | test |
+|---|---:|---:|
+| identity | 0.573443 | 0.577635 |
+| no_action_warp_residual_control | 0.454647 | 0.462999 |
+| action_affine_warp_only_dx_dyaw | 0.442003 | 0.443065 |
+| action_affine_warp_residual_dx_dyaw | 0.417755 | 0.423092 |
+| action_affine_warp_residual_full | 0.402270 | 0.407421 |
+
+H=4 test subset normalized MSE:
+
+| model | turning-heavy | strongest-turn | forward-slow | forward-fast |
+|---|---:|---:|---:|---:|
+| identity | 0.695034 | 0.720741 | 0.525520 | 0.603858 |
+| no_action_warp_residual_control | 0.533032 | 0.558089 | 0.433289 | 0.478394 |
+| action_affine_warp_only_dx_dyaw | 0.519206 | 0.537389 | 0.404339 | 0.463608 |
+| action_affine_warp_residual_dx_dyaw | 0.488184 | 0.511764 | 0.387465 | 0.441558 |
+| action_affine_warp_residual_full | 0.471021 | 0.493009 | 0.374295 | 0.424345 |
+
+Warp diagnostics on test:
+
+| model | mean tx | mean ty | mean warp mag | saturation any % | residual/warp norm |
+|---|---:|---:|---:|---:|---:|
+| no_action_warp_residual_control | 0 | 0 | 0 | 0 | n/a |
+| action_affine_warp_only_dx_dyaw | 0.005056 | 0.026045 | 0.049164 | 0 | n/a |
+| action_affine_warp_residual_dx_dyaw | 0.031653 | 0.028990 | 0.044975 | 0 | 0.711250 |
+| action_affine_warp_residual_full | 0.004515 | 0.022525 | 0.048098 | 0 | 0.649717 |
+
+Critical gate result:
+
+| gate | dx_dyaw residual | full residual |
+|---|---:|---:|
+| H=4 test beats full Conv1x1 `0.449780` | pass | pass |
+| turning-heavy H=4 beats full Conv1x1 `0.521237` | pass | pass |
+| strongest-turn H=4 beats action 3x3 dx_dyaw `0.570012` | pass | pass |
+| beats no-action warp control H=4 | pass | pass |
+| beats no-action warp control turning H=4 | pass | pass |
+| strong pass: turning `<= 0.510` and overall `<= 0.445` | pass | pass |
+| heavy warp-parameter saturation | no | no |
+
+Interpretation:
+
+- Action-induced warp helped more than fixed 3x3 local mixing.
+- Warp-only already beat the old Conv1x1 and 3x3 H=4 gates, so the warp itself
+  contributes.
+- Warp-residual improved beyond warp-only, but residual correction did not
+  dominate the warp signal; the residual/warp norm stayed below 1.
+- Full action outperformed `dx_dyaw` in this run, so `dy_local` was useful or at
+  least not harmful in this parameterization.
+- The turning-heavy and strongest-turn H=4 failure modes improved materially.
+
+Next decision:
+
+Proceed to H=4 multi-step training for `ActionAffineWarpResidual`, keeping
+`dx_dyaw` as the prioritized setting and `full` as the secondary comparison.
+If action remains weak under multi-step training, test target-offset or
+frameskip before increasing backbone size. If warp parameters become saturated
+or incoherent, revisit action/latent alignment. Do not proceed to CEM/MPC yet.

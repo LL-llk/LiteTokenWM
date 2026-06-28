@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 
@@ -158,6 +159,186 @@ class ActionFiLM3x3Lite(nn.Module):
         h = h * (1.0 + gamma[:, :, None, None]) + beta[:, :, None, None]
         delta = self.out_proj(self.act(h))
         return z_t + self.alpha * delta
+
+    def rollout(self, z_t: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
+        current = z_t
+        preds = []
+        for t in range(actions.shape[1]):
+            current = self(current, actions[:, t])
+            preds.append(current)
+        return torch.stack(preds, dim=1)
+
+
+class ActionAffineWarpOnly(nn.Module):
+    """Action-conditioned SIM(2)-style affine warp without residual correction.
+
+    PyTorch affine_grid theta maps output coordinates to input coordinates, so
+    physical signs are intentionally learned from data rather than hard-coded.
+    """
+
+    def __init__(
+        self,
+        action_dim: int = 2,
+        hidden_dim: int = 64,
+        rotation_bound: float = 0.35,
+        log_scale_bound: float = 0.10,
+        translation_bound: float = 0.35,
+    ) -> None:
+        super().__init__()
+        self.action_dim = action_dim
+        self.hidden_dim = hidden_dim
+        self.rotation_bound = rotation_bound
+        self.log_scale_bound = log_scale_bound
+        self.translation_bound = translation_bound
+        self.action_mlp = nn.Sequential(
+            nn.Linear(action_dim, hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, 4),
+        )
+        nn.init.zeros_(self.action_mlp[-1].weight)
+        nn.init.zeros_(self.action_mlp[-1].bias)
+
+    def warp_params(self, action_t: torch.Tensor) -> torch.Tensor:
+        raw = self.action_mlp(action_t)
+        bounded = torch.tanh(raw)
+        bounds = torch.tensor(
+            [self.rotation_bound, self.log_scale_bound, self.translation_bound, self.translation_bound],
+            device=action_t.device,
+            dtype=action_t.dtype,
+        )
+        return bounded * bounds
+
+    def theta_from_params(self, params: torch.Tensor) -> torch.Tensor:
+        rotation, log_scale, tx, ty = params.unbind(dim=1)
+        scale = torch.exp(log_scale)
+        cos_r = torch.cos(rotation) * scale
+        sin_r = torch.sin(rotation) * scale
+        theta = torch.zeros(params.shape[0], 2, 3, device=params.device, dtype=params.dtype)
+        theta[:, 0, 0] = cos_r
+        theta[:, 0, 1] = -sin_r
+        theta[:, 1, 0] = sin_r
+        theta[:, 1, 1] = cos_r
+        theta[:, 0, 2] = tx
+        theta[:, 1, 2] = ty
+        return theta
+
+    def warp(self, z_t: torch.Tensor, action_t: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        params = self.warp_params(action_t)
+        theta = self.theta_from_params(params)
+        grid = F.affine_grid(theta, size=z_t.shape, align_corners=False)
+        z_warp = F.grid_sample(z_t, grid, mode="bilinear", padding_mode="border", align_corners=False)
+        return z_warp, params, theta
+
+    def forward(self, z_t: torch.Tensor, action_t: torch.Tensor) -> torch.Tensor:
+        z_warp, _, _ = self.warp(z_t, action_t)
+        return z_warp
+
+    def rollout(self, z_t: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
+        current = z_t
+        preds = []
+        for t in range(actions.shape[1]):
+            current = self(current, actions[:, t])
+            preds.append(current)
+        return torch.stack(preds, dim=1)
+
+
+class NoActionWarpResidualControl(nn.Module):
+    """Identity-warp residual control with lightweight 1x1 correction only."""
+
+    def __init__(self, channels: int = 384, hidden_dim: int = 96, num_groups: int = 8) -> None:
+        super().__init__()
+        self.channels = channels
+        self.hidden_dim = hidden_dim
+        self.in_proj = nn.Conv2d(channels, hidden_dim, kernel_size=1)
+        self.norm = nn.GroupNorm(num_groups=num_groups, num_channels=hidden_dim)
+        self.act = nn.SiLU()
+        self.out_proj = nn.Conv2d(hidden_dim, channels, kernel_size=1)
+        self.alpha = nn.Parameter(torch.tensor(0.1, dtype=torch.float32))
+        nn.init.zeros_(self.out_proj.weight)
+        nn.init.zeros_(self.out_proj.bias)
+
+    def correction(self, z_t: torch.Tensor) -> torch.Tensor:
+        return self.out_proj(self.act(self.norm(self.in_proj(z_t))))
+
+    def forward(self, z_t: torch.Tensor, action_t: torch.Tensor | None = None) -> torch.Tensor:
+        return z_t + self.alpha * self.correction(z_t)
+
+    def rollout(self, z_t: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
+        current = z_t
+        preds = []
+        for _ in range(actions.shape[1]):
+            current = self(current, None)
+            preds.append(current)
+        return torch.stack(preds, dim=1)
+
+
+class ActionAffineWarpResidual(nn.Module):
+    """Action-induced affine warp plus lightweight action-FiLM residual correction."""
+
+    def __init__(
+        self,
+        channels: int = 384,
+        action_dim: int = 2,
+        hidden_dim: int = 96,
+        num_groups: int = 8,
+        warp_hidden_dim: int = 64,
+        rotation_bound: float = 0.35,
+        log_scale_bound: float = 0.10,
+        translation_bound: float = 0.35,
+    ) -> None:
+        super().__init__()
+        self.channels = channels
+        self.action_dim = action_dim
+        self.hidden_dim = hidden_dim
+        self.warp = ActionAffineWarpOnly(
+            action_dim=action_dim,
+            hidden_dim=warp_hidden_dim,
+            rotation_bound=rotation_bound,
+            log_scale_bound=log_scale_bound,
+            translation_bound=translation_bound,
+        )
+        self.in_proj = nn.Conv2d(channels, hidden_dim, kernel_size=1)
+        self.norm = nn.GroupNorm(num_groups=num_groups, num_channels=hidden_dim)
+        self.film_mlp = nn.Sequential(
+            nn.Linear(action_dim, hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, 2 * hidden_dim),
+        )
+        self.act = nn.SiLU()
+        self.out_proj = nn.Conv2d(hidden_dim, channels, kernel_size=1)
+        self.alpha = nn.Parameter(torch.tensor(0.1, dtype=torch.float32))
+        nn.init.zeros_(self.film_mlp[-1].weight)
+        nn.init.zeros_(self.film_mlp[-1].bias)
+        nn.init.zeros_(self.out_proj.weight)
+        nn.init.zeros_(self.out_proj.bias)
+
+    @property
+    def rotation_bound(self) -> float:
+        return self.warp.rotation_bound
+
+    @property
+    def log_scale_bound(self) -> float:
+        return self.warp.log_scale_bound
+
+    @property
+    def translation_bound(self) -> float:
+        return self.warp.translation_bound
+
+    def correction(self, z_warp: torch.Tensor, action_t: torch.Tensor) -> torch.Tensor:
+        h = self.norm(self.in_proj(z_warp))
+        gamma, beta = self.film_mlp(action_t).chunk(2, dim=1)
+        h = h * (1.0 + gamma[:, :, None, None]) + beta[:, :, None, None]
+        return self.out_proj(self.act(h))
+
+    def forward(self, z_t: torch.Tensor, action_t: torch.Tensor) -> torch.Tensor:
+        z_warp, _, _ = self.warp.warp(z_t, action_t)
+        return z_warp + self.alpha * self.correction(z_warp, action_t)
+
+    def forward_with_diagnostics(self, z_t: torch.Tensor, action_t: torch.Tensor) -> dict[str, torch.Tensor]:
+        z_warp, params, theta = self.warp.warp(z_t, action_t)
+        correction = self.correction(z_warp, action_t)
+        pred = z_warp + self.alpha * correction
+        return {"pred": pred, "z_warp": z_warp, "params": params, "theta": theta, "correction": correction}
 
     def rollout(self, z_t: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
         current = z_t
