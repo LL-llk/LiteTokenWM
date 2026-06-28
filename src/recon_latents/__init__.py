@@ -12,14 +12,23 @@ from .actions import (
     wrap_to_pi,
 )
 from .dataset import ReconDinoLatentDataset
-from .models import Conv1x1FiLMResidualBaseline, IdentityBaseline, NoActionResidualBaseline, count_parameters
+from .models import (
+    ActionFiLM3x3Lite,
+    Conv1x1FiLMResidualBaseline,
+    IdentityBaseline,
+    NoAction3x3ResidualBaseline,
+    NoActionResidualBaseline,
+    count_parameters,
+)
 
 __all__ = [
     "ACTION_DIM_PRESETS",
     "CONTINUOUS_ACTION_NAMES",
     "ActionNormalizer",
+    "ActionFiLM3x3Lite",
     "Conv1x1FiLMResidualBaseline",
     "IdentityBaseline",
+    "NoAction3x3ResidualBaseline",
     "NoActionResidualBaseline",
     "ReconDinoLatentDataset",
     "action_dim_indices",

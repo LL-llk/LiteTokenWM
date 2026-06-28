@@ -287,7 +287,44 @@ alignment, or goal-distance definitions before building a planner.
 
 Current decision:
 
-Proceed to `ActionFiLM3x3Lite`, but treat it as a targeted diagnostic model, not
-as a planner. The required pass condition is stronger than the Conv1x1 result:
-`full` or `dx_dyaw` should beat no-action on test one-step, test H=4 rollout, and
-turning-heavy H=4 rollout by a clear margin.
+`ActionFiLM3x3Lite` has now been tested as a targeted diagnostic model, not as a
+planner. It uses hidden dim 96, depthwise separable 3x3 spatial mixing,
+GroupNorm, SiLU, FiLM action conditioning, zero-initialized residual projection,
+and a learnable residual scale initialized to 0.1.
+
+Results:
+
+| model | params | one-step test NMSE | H=4 test NMSE | turning-heavy H=4 |
+|---|---:|---:|---:|---:|
+| no_action_3x3 | 84865 | 0.356605 | 0.470633 | 0.550314 |
+| action_film_3x3_dx_dyaw | 103777 | 0.343060 | 0.457191 | 0.537467 |
+| action_film_3x3_full | 103873 | 0.343301 | 0.458952 | 0.540132 |
+
+Conv1x1 references:
+
+- full Conv1x1 H=4 test NMSE: 0.449780
+- full Conv1x1 turning-heavy H=4 test NMSE: 0.521237
+- no-action Conv1x1 H=4 test NMSE: 0.456097
+- no-action Conv1x1 turning-heavy H=4 test NMSE: 0.521729
+
+Gate result:
+
+- ActionFiLM3x3Lite beats NoAction3x3 overall and on turning-heavy H=4.
+- ActionFiLM3x3Lite does not beat the prior full Conv1x1 H=4 baseline.
+- ActionFiLM3x3Lite does not beat the prior full Conv1x1 turning-heavy H=4
+  baseline.
+- The strong turning-heavy target of `<= 0.510` was not met.
+- Parameter and latency budgets were acceptable on local MPS.
+
+Interpretation:
+
+Local 3x3 spatial mixing did not solve the important failure mode. The action
+path helps relative to NoAction3x3, but the 3x3 diagnostic is worse than the
+previous Conv1x1 models for H=4 rollout. This suggests the issue is not simply
+missing local convolutional capacity.
+
+Recommended next diagnostic:
+
+Proceed to an Action-Warp-Residual diagnostic, or revisit action/latent
+alignment and rollout loss before increasing generic model capacity. Do not
+advance to CEM/MPC candidate ranking and do not claim planning ability.

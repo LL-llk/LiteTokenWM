@@ -43,14 +43,16 @@ loss:
     delta_mse: 0.25
 
 training:
-  epochs: 20
+  epochs: 10
   batch_size: 32
   optimizer: adamw
   lr: 0.001
   weight_decay: 0.0001
   seed: 17
   device: auto
-  checkpoint_dir: checkpoints/recon_latent_backbones/action_film_3x3_lite
+  checkpoint_dir: checkpoints/recon_latent_3x3
+  report_json: reports/recon_dinov2/action_film_3x3_metrics.json
+  report_markdown: reports/recon_dinov2/action_film_3x3_summary.md
 
 metrics:
   - one_step_normalized_mse
@@ -71,8 +73,14 @@ stopping_criteria:
     - Beats NoActionResidualCNN by a meaningful margin.
     - H=4 recursive rollout remains stable relative to identity.
     - Turning-heavy subset benefits from signed dyaw conditioning.
+    - Overall H=4 test NMSE is no worse than full Conv1x1 baseline.
+    - Turning-heavy H=4 test NMSE beats full Conv1x1 baseline.
 
 next_if_passes:
   - Try H=4 rollout training.
   - Add goal latent scoring sanity checks.
   - Delay CEM/MPC candidate ranking until goal scoring passes.
+
+current_diagnostic_result:
+  status: failed_conv1x1_h4_gates
+  note: ActionFiLM3x3Lite improved over NoAction3x3, but did not beat the prior Conv1x1 full baseline on overall or turning-heavy H=4 rollout.

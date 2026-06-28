@@ -206,12 +206,109 @@ Criteria for moving beyond this baseline:
 
 Recommended branches from here:
 
-- The action ablations justify trying `ActionFiLM3x3Lite` next, but the go/no-go
-  metric must emphasize H=4 turning-heavy rollout, where Conv1x1 action gains
-  were marginal.
-- If rollout drifts, try multi-step training or ConvGRU+FiLM.
+- Done: `ActionFiLM3x3Lite` was tested as a lightweight spatial diagnostic.
+- The next diagnostic should be an action-warp-residual model or a direct review
+  of action/latent alignment and loss, not a larger generic backbone.
 - If one-step fails, revisit action normalization, latent loss, and action/latent
   alignment before increasing model capacity.
+
+## ActionFiLM3x3Lite Diagnostic
+
+Why this was tested:
+
+- Conv1x1 FiLM proved action signal exists but did not meaningfully improve
+  turning-heavy H=4 rollout.
+- Local 3x3 spatial mixing was the smallest CNN-style change that could model
+  neighboring patch interactions without adding attention, U-Nets, or
+  reconstruction heads.
+
+Run:
+
+```bash
+PYTHONPATH=src .venv/bin/python tools/recon/run_latent_3x3_diagnostic.py \
+  --latent-root data/processed/recon_dinov2_vits14_224 \
+  --history-len 1 \
+  --rollout-horizon 4 \
+  --epochs 10 \
+  --batch-size 32 \
+  --device auto
+```
+
+Models:
+
+- `no_action_3x3`: no-action depthwise-separable 3x3 residual control.
+- `action_film_3x3_dx_dyaw`: `[dx_local, dyaw]`.
+- `action_film_3x3_full`: `[dx_local, dy_local, dyaw]`.
+
+Parameter counts and latency:
+
+| model | params | ms / forward |
+|---|---:|---:|
+| no_action_3x3 | 84865 | 1.0244 |
+| action_film_3x3_dx_dyaw | 103777 | 1.1420 |
+| action_film_3x3_full | 103873 | 1.1437 |
+
+One-step normalized MSE:
+
+| model | val | test | test MSE | test cosine |
+|---|---:|---:|---:|---:|
+| identity | 0.424515 | 0.427939 | 2.536371 | 0.214045 |
+| no_action_3x3 | 0.349526 | 0.356605 | 2.113293 | 0.188722 |
+| action_film_3x3_dx_dyaw | 0.336399 | 0.343060 | 2.032531 | 0.182422 |
+| action_film_3x3_full | 0.336250 | 0.343301 | 2.033925 | 0.181023 |
+
+H=4 rollout normalized MSE:
+
+| model | val | test |
+|---|---:|---:|
+| identity | 0.573443 | 0.577635 |
+| no_action_3x3 | 0.459723 | 0.470633 |
+| action_film_3x3_dx_dyaw | 0.447368 | 0.457191 |
+| action_film_3x3_full | 0.448997 | 0.458952 |
+
+Turning-heavy H=4 test normalized MSE:
+
+| model | NMSE |
+|---|---:|
+| identity | 0.695034 |
+| no_action_3x3 | 0.550314 |
+| action_film_3x3_dx_dyaw | 0.537467 |
+| action_film_3x3_full | 0.540132 |
+
+Forward subset H=4 test normalized MSE:
+
+| model | forward_slow | forward_fast |
+|---|---:|---:|
+| identity | 0.525520 | 0.603858 |
+| no_action_3x3 | 0.439011 | 0.486797 |
+| action_film_3x3_dx_dyaw | 0.419072 | 0.475145 |
+| action_film_3x3_full | 0.420755 | 0.474888 |
+
+Critical gates:
+
+| gate | dx_dyaw | full |
+|---|---:|---:|
+| overall H=4 test <= full Conv1x1 0.449780 | fail | fail |
+| turning-heavy H=4 test < full Conv1x1 0.521237 | fail | fail |
+| turning-heavy H=4 beats NoAction3x3 | pass | pass |
+| strong turning-heavy H=4 <= 0.510 | fail | fail |
+| params <= 300k | pass | pass |
+
+Interpretation:
+
+- 3x3 action conditioning helps over NoAction3x3.
+- NoAction3x3 is worse than the earlier no-action Conv1x1 baseline on H=4
+  rollout, so local 3x3 mixing alone did not help.
+- ActionFiLM3x3Lite does not beat the existing full Conv1x1 H=4 baseline
+  overall or on turning-heavy H=4.
+- The important failure mode remains: turning-heavy H=4 rollout is not solved.
+- This is not evidence of planning ability.
+
+Next decision:
+
+Proceed to an Action-Warp-Residual diagnostic or revisit action/latent alignment
+and rollout loss before increasing generic backbone capacity. Do not move to CEM
+or MPC yet.
 
 Open questions:
 

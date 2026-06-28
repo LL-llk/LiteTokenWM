@@ -22,8 +22,10 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from recon_latents import (  # noqa: E402
     ActionNormalizer,
+    ActionFiLM3x3Lite,
     Conv1x1FiLMResidualBaseline,
     IdentityBaseline,
+    NoAction3x3ResidualBaseline,
     NoActionResidualBaseline,
     action_dim_names,
     select_action_dims,
@@ -460,10 +462,16 @@ def fit_action_normalizer(latent_root: Path, action_preset: str) -> ActionNormal
 def build_model(spec: VariantSpec, hidden_dim: int) -> torch.nn.Module:
     if spec.model_name == "no_action_residual":
         return NoActionResidualBaseline(channels=384, hidden_dim=hidden_dim)
+    if spec.model_name == "no_action_3x3":
+        return NoAction3x3ResidualBaseline(channels=384, hidden_dim=hidden_dim)
     if spec.model_name == "conv1x1_film":
         if spec.action_preset is None:
             raise ValueError("conv1x1_film requires action_preset")
         return Conv1x1FiLMResidualBaseline(channels=384, action_dim=len(action_dim_names(spec.action_preset)), hidden_dim=hidden_dim)
+    if spec.model_name == "action_film_3x3_lite":
+        if spec.action_preset is None:
+            raise ValueError("action_film_3x3_lite requires action_preset")
+        return ActionFiLM3x3Lite(channels=384, action_dim=len(action_dim_names(spec.action_preset)), hidden_dim=hidden_dim)
     raise ValueError(f"unknown model name: {spec.model_name}")
 
 
