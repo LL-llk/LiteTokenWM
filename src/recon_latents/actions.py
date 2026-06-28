@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from typing import Any
+
 import numpy as np
 
 
@@ -47,3 +50,86 @@ def one_hot_atomic_labels(labels: list[str], vocab: list[str] | None = None) -> 
             raise ValueError(f"unknown atomic label {label!r}; known labels={vocab}")
         one_hot[i, label_to_index[label]] = 1.0
     return one_hot, vocab
+
+
+@dataclass
+class ActionNormalizer:
+    """Standardize continuous actions using train-split statistics."""
+
+    mean: np.ndarray
+    std: np.ndarray
+    clip_low: np.ndarray | None = None
+    clip_high: np.ndarray | None = None
+    eps: float = 1e-6
+
+    @classmethod
+    def fit(
+        cls,
+        actions: np.ndarray,
+        clip: bool = False,
+        clip_percentiles: tuple[float, float] = (1.0, 99.0),
+        eps: float = 1e-6,
+    ) -> "ActionNormalizer":
+        actions = np.asarray(actions, dtype=np.float32)
+        if actions.ndim != 2:
+            raise ValueError(f"actions must have shape [N, A], got {actions.shape}")
+        clip_low = clip_high = None
+        fit_actions = actions
+        if clip:
+            clip_low = np.percentile(actions, clip_percentiles[0], axis=0).astype(np.float32)
+            clip_high = np.percentile(actions, clip_percentiles[1], axis=0).astype(np.float32)
+            fit_actions = np.clip(actions, clip_low, clip_high)
+        mean = fit_actions.mean(axis=0).astype(np.float32)
+        std = fit_actions.std(axis=0).astype(np.float32)
+        std = np.maximum(std, eps).astype(np.float32)
+        return cls(mean=mean, std=std, clip_low=clip_low, clip_high=clip_high, eps=eps)
+
+    def transform(self, actions: Any) -> Any:
+        if _is_torch_tensor(actions):
+            import torch
+
+            mean = torch.as_tensor(self.mean, device=actions.device, dtype=actions.dtype)
+            std = torch.as_tensor(self.std, device=actions.device, dtype=actions.dtype)
+            x = actions
+            if self.clip_low is not None and self.clip_high is not None:
+                low = torch.as_tensor(self.clip_low, device=actions.device, dtype=actions.dtype)
+                high = torch.as_tensor(self.clip_high, device=actions.device, dtype=actions.dtype)
+                x = torch.clamp(x, low, high)
+            return (x - mean) / std
+
+        x = np.asarray(actions, dtype=np.float32)
+        if self.clip_low is not None and self.clip_high is not None:
+            x = np.clip(x, self.clip_low, self.clip_high)
+        return (x - self.mean) / self.std
+
+    def inverse_transform(self, actions: Any) -> Any:
+        if _is_torch_tensor(actions):
+            import torch
+
+            mean = torch.as_tensor(self.mean, device=actions.device, dtype=actions.dtype)
+            std = torch.as_tensor(self.std, device=actions.device, dtype=actions.dtype)
+            return actions * std + mean
+        return np.asarray(actions, dtype=np.float32) * self.std + self.mean
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "mean": self.mean.tolist(),
+            "std": self.std.tolist(),
+            "clip_low": None if self.clip_low is None else self.clip_low.tolist(),
+            "clip_high": None if self.clip_high is None else self.clip_high.tolist(),
+            "eps": self.eps,
+        }
+
+    @classmethod
+    def from_state_dict(cls, state: dict[str, Any]) -> "ActionNormalizer":
+        return cls(
+            mean=np.asarray(state["mean"], dtype=np.float32),
+            std=np.asarray(state["std"], dtype=np.float32),
+            clip_low=None if state.get("clip_low") is None else np.asarray(state["clip_low"], dtype=np.float32),
+            clip_high=None if state.get("clip_high") is None else np.asarray(state["clip_high"], dtype=np.float32),
+            eps=float(state.get("eps", 1e-6)),
+        )
+
+
+def _is_torch_tensor(value: Any) -> bool:
+    return value.__class__.__module__.startswith("torch") and value.__class__.__name__ == "Tensor"

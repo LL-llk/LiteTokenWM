@@ -215,3 +215,76 @@ Remaining risks:
 - Continuous actions are pose-derived pseudo-actions, not raw controls.
 - `facebookresearch/dinov2:main` is floating unless replaced by a commit hash.
 - Splits are seeded trajectory-level splits, not official RECON splits.
+
+## Comprehensive DINOv2 Latent Audit
+
+Run:
+
+```bash
+PYTHONPATH=src .venv/bin/python tools/recon/audit_dino_latents_comprehensive.py \
+  --latent-root data/processed/recon_dinov2_vits14_224 \
+  --output-root reports/recon_dinov2/comprehensive_audit \
+  --max-probe-epochs 20 \
+  --device auto
+```
+
+The audit checks:
+
+- shard integrity, dtypes, shapes, NaN/Inf status, and action/frame alignment
+- global feature statistics, patch norms, channel summaries, and latent outliers
+- temporal smoothness for gaps `{1, 2, 4, 8, 16}`
+- continuous action distributions and large outliers
+- atomic label distributions and action statistics by label
+- action-latent alignment for offsets `{-1, 0, +1}`
+- tiny diagnostic action probes, not world-model training
+- goal-distance monotonicity and latent-vs-pose distance correlation
+- cross-split nearest neighbors for possible split leakage
+- patch spatial norm/residual maps for CNN-style future models
+- training window counts and estimated batch tensor memory
+- reproducibility metadata and command-line arguments
+
+Why action-latent alignment matters:
+
+The future transition model will consume `z_t, a_t` to predict `z_{t+1}`. The
+audit compares `z_{t+1} - z_t` against actions at offsets `-1`, `0`, and `+1`.
+The full audit found offset `0` to be the best-looking offset by simple
+correlation, supporting the current convention:
+
+```text
+actions_continuous[t] -> patch_latents[t] to patch_latents[t+1]
+```
+
+Why goal-distance reliability matters:
+
+Future planning will score predicted latents against goal latents. The audit
+samples real future goals and checks whether latent distance tends to decrease
+as the trajectory approaches the goal. This is not a planner yet; it is a sanity
+check that DINOv2 latent distance contains usable progress-to-goal signal.
+
+Why patch spatial structure matters:
+
+Patch latents are stored as `[T, 16, 16, 384]` so CNN+FiLM and ConvGRU models
+can use local spatial structure. The comprehensive audit computes average patch
+norm maps, temporal residual maps, residual maps by atomic label, high/low turn
+maps, and center-vs-border statistics.
+
+Metrics to inspect before training the next baseline:
+
+- integrity errors must be zero
+- every shard must satisfy `len(patch_latents) == len(actions_continuous) + 1`
+- offset `0` should remain the most plausible action-latent alignment
+- cross-split nearest-neighbor distances should not reveal obvious duplicates
+- goal-distance curves should decrease on average for short horizons
+- training window counts should support the intended `K/H` setting
+- action outliers should be understood before fitting dynamics
+
+Latest comprehensive audit outputs:
+
+```text
+reports/recon_dinov2/comprehensive_audit/
+  comprehensive_audit_summary.json
+  comprehensive_audit_report.md
+  figures/
+  outliers/
+  tables/
+```

@@ -19,6 +19,7 @@ reports/
 torch_hub/
 
 # Training/experiment outputs
+checkpoints/
 wandb/
 runs/
 outputs/
