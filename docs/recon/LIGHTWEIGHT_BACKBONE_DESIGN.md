@@ -679,3 +679,76 @@ Design conclusion:
 - Next modeling work should target goal scoring: sequence-aware objective,
   target-offset/frameskip, calibrated DINO-space distance, or action/latent
   alignment checks.
+
+## AWR-WM-Stable Objective Update
+
+Planner and ranking work was paused to execute Solution 1: improve the current
+AWR-WM transition model without changing the backbone. The stable sweep kept the
+same architecture:
+
+```text
+ActionAffineWarpResidualFull
+a_t = [dx_local, dy_local, dyaw]
+```
+
+No DINOv2 re-encoding, planner, ranking loop, CEM, MPC, Transformer, AdaLN,
+image reconstruction, or remote server was used.
+
+Norm drift was checked first with post-hoc counterfactual rescaling. Oracle
+true-norm correction made long-horizon NMSE worse:
+
+| horizon | baseline final NMSE | oracle norm final NMSE |
+|---|---:|---:|
+| H=8 | 0.557176 | 0.644401 |
+| H=12 | 0.632046 | 0.734205 |
+
+This means norm shrink is observable but not the main standalone fix. Norm loss
+was skipped for the stable sweep.
+
+Stable training objective:
+
+```text
+L = L_1step + lambda_h4 * L_rollout_H4 + lambda_h8 * L_rollout_H8
+L terms = normalized_mse + cosine_distance
+```
+
+Experiments:
+
+| experiment | lambda H4 | lambda H8 | norm loss | sample weighting |
+|---|---:|---:|---:|---|
+| E1 mixed H4/H8 | 0.5 | 0.25 | 0 | none |
+| E3 weighted | 0.5 | 0.25 | 0 | turning/high-delta, 1.5x capped at 2.0 |
+
+Test results:
+
+| model | H1 final | H4 final | H8 final | H12 final | H8 norm ratio |
+|---|---:|---:|---:|---:|---:|
+| previous current best | 0.312047 | 0.462502 | 0.557176 | 0.632046 | 0.803090 |
+| E1 mixed H4/H8 | 0.313345 | 0.452519 | 0.529877 | 0.579786 | 0.806969 |
+| E3 weighted | 0.313810 | 0.454115 | 0.532918 | 0.582998 | 0.793605 |
+
+H=8 test subset final NMSE:
+
+| model | turning-heavy | strongest-turn | forward-fast | high latent-delta |
+|---|---:|---:|---:|---:|
+| previous current best | 0.583749 | 0.613837 | 0.602574 | 0.617339 |
+| E1 mixed H4/H8 | 0.555373 | 0.586405 | 0.575133 | 0.591843 |
+| E3 weighted | 0.558538 | 0.588928 | 0.574695 | 0.593334 |
+
+E1 is the best current lightweight transition checkpoint candidate. It improves
+H=8 final NMSE, H=12 final NMSE, turning-heavy H=8, strongest-turn H=8, and
+high-delta H=8 while keeping one-step degradation small.
+
+Current design decision:
+
+- Main backbone is now `ActionAffineWarpResidualFull + mixed H4/H8 stable
+  rollout objective`.
+- The checkpoint candidate is
+  `checkpoints/recon_awr_wm_stable/E1_mixed_h4_h8/best.pt`.
+- The weighted E3 objective is useful evidence but not the default candidate.
+- Do not add norm loss unless a future train-time objective proves useful;
+  post-hoc norm correction failed this gate.
+- Server rental is not needed for this scale of diagnostics.
+- If E1 later fails targeted prediction/failure diagnostics, move to Solution 2:
+  SE(2) warp, mixture-of-warps, dynamic-filter residual, or short history
+  context.

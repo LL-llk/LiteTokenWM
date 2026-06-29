@@ -755,3 +755,77 @@ Current backbone decision:
 - Transformer/AdaLN remains a later optional comparison, not the current path.
 - ShiftBlend remains only a future speed surrogate if affine-warp inference
   becomes too slow in a larger candidate-loop context.
+
+## AWR-WM-Stable Solution 1 Update
+
+The next task paused planner/ranking work and tested only stable training
+objectives for the existing AWR-WM backbone. No planner, ranking loop, CEM, MPC,
+goal scoring, DINOv2 re-encoding, remote server, Transformer, or AdaLN model was
+used.
+
+Norm counterfactual gate:
+
+| horizon | no correction final NMSE | oracle true-norm final NMSE | decision |
+|---|---:|---:|---|
+| H=8 | 0.557176 | 0.644401 | skip norm loss |
+| H=12 | 0.632046 | 0.734205 | skip norm loss |
+
+The oracle true-norm correction worsened long-horizon final NMSE, so the norm
+loss experiment was skipped.
+
+Stable sweep command:
+
+```bash
+PYTHONPATH=src .venv/bin/python tools/recon/run_awr_wm_stable_sweep.py \
+  --latent-root data/processed/recon_dinov2_vits14_224 \
+  --current-checkpoint checkpoints/recon_latent_warp_rollout_loss/action_affine_warp_residual_full_lambda_0_5/best.pt \
+  --epochs 10 \
+  --batch-size 16 \
+  --rollout-horizon-train 8 \
+  --train-device cpu \
+  --eval-device auto
+```
+
+The runner trained only `action_affine_warp_residual_full`. It evaluated the
+current best checkpoint and two small stable objectives:
+
+- `E1_mixed_h4_h8`: `L_1step + 0.5 * L_H4 + 0.25 * L_H8`.
+- `E3_mixed_h4_h8_turn_highdelta`: same objective with turning/high-delta
+  sample weighting.
+
+Test overall:
+
+| model | H1 final | H4 cumulative | H4 final | H8 cumulative | H8 final | H12 cumulative | H12 final |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| previous current best | 0.312047 | 0.397360 | 0.462502 | 0.458516 | 0.557176 | 0.504784 | 0.632046 |
+| E1 mixed H4/H8 | 0.313345 | 0.393191 | 0.452519 | 0.446100 | 0.529877 | 0.482401 | 0.579786 |
+| E3 weighted | 0.313810 | 0.394207 | 0.454115 | 0.447918 | 0.532918 | 0.484737 | 0.582998 |
+
+Test subset final NMSE:
+
+| model | horizon | turning-heavy | strongest-turn | forward-fast | high latent-delta |
+|---|---:|---:|---:|---:|---:|
+| previous current best | H=4 | 0.507560 | 0.536491 | 0.497587 | 0.525874 |
+| previous current best | H=8 | 0.583749 | 0.613837 | 0.602574 | 0.617339 |
+| E1 mixed H4/H8 | H=4 | 0.497381 | 0.525707 | 0.484558 | 0.518123 |
+| E1 mixed H4/H8 | H=8 | 0.555373 | 0.586405 | 0.575133 | 0.591843 |
+| E3 weighted | H=4 | 0.498945 | 0.526333 | 0.486444 | 0.519076 |
+| E3 weighted | H=8 | 0.558538 | 0.588928 | 0.574695 | 0.593334 |
+
+Decision:
+
+- `E1_mixed_h4_h8` is the best AWR-WM-Stable checkpoint candidate.
+- It improves H=8 final NMSE by 4.90% and H=12 final NMSE by 8.27% relative to
+  the previous current best.
+- It also improves H=8 turning-heavy final NMSE by 4.86% and strongest-turn
+  final NMSE by 4.47%.
+- One-step final NMSE worsens only 0.42%, which is acceptable for this stable
+  objective.
+- E3 also improves over the previous checkpoint but is slightly weaker overall.
+
+Updated next step:
+
+Keep planner/ranking paused. Treat
+`checkpoints/recon_awr_wm_stable/E1_mixed_h4_h8/best.pt` as the next transition
+checkpoint candidate and run targeted prediction/failure diagnostics on that
+checkpoint before returning to goal scoring or planner prototypes.
