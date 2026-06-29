@@ -829,3 +829,61 @@ Keep planner/ranking paused. Treat
 `checkpoints/recon_awr_wm_stable/E1_mixed_h4_h8/best.pt` as the next transition
 checkpoint candidate and run targeted prediction/failure diagnostics on that
 checkpoint before returning to goal scoring or planner prototypes.
+
+## ActionCond-v1 H8 Consolidated Decision
+
+The H8 ActionCond-v1 branch is now decision-complete for the current acceptance
+scope. This section is documentation only: no planner, ranking, CEM, MPC, goal
+scoring, DINOv2 re-encoding, H12 acceptance gate, A2 delta loss, norm loss, or
+endpoint reverse/ranking loss was used.
+
+Current accepted baseline:
+
+- `A0_split` is promoted as the main H8 ActionCond-v1 baseline.
+- Checkpoint path:
+  `checkpoints/recon_awr_wm_actioncond_v1/a0_split/best.pt`.
+- Architecture: A0-split keeps the affine warp branch conditioned on the
+  original normalized 3D local action `[dx_local, dy_local, dyaw]`, and gives
+  the FiLM/residual branch the normalized 9D ActionCond-v1 feature:
+  `[dx_local, dy_local, dyaw, x_cum, y_cum, yaw_cum, step01, sin_step, cos_step]`.
+- The cumulative SE(2) pose is computed from raw unnormalized actions before
+  feature normalization.
+
+Status summary:
+
+| model | status | reason |
+|---|---|---|
+| `E1_mixed_h4_h8` | superseded stable predecessor | improved H8 rollout stability, but retained endpoint ordered-action weakness |
+| `A0_split` | accepted main baseline | fixed the main action-conditioning weakness and passed latency after vectorized feature construction |
+| `A1_path` | stable positive ablation, not promoted | H8 improved, but path NMSE improved only 0.204% vs A0 and early steps/strongest subset regressed slightly |
+| `A1b_mixed_path` | stronger positive ablation than A1, not promoted | H8 and path improved, but path NMSE improved only 0.311% vs A0 and endpoint SE2 to H8 reverse-gap correlation did not improve over A0 |
+
+Key H8 comparison:
+
+| model | H1 NMSE | H8 NMSE | path NMSE | H8 norm ratio | endpoint SE2 -> H8 reverse corr | decision |
+|---|---:|---:|---:|---:|---:|---|
+| `E1_mixed_h4_h8` | 0.308190 | 0.529877 | 0.446100 | 0.806969 | -0.062835 | superseded |
+| `A0_split` | 0.307147 | 0.524185 | 0.442822 | 0.784475 | 0.134793 | promoted |
+| `A1_path` | 0.307487 | 0.521883 | 0.441919 | 0.787284 | 0.129990 | ablation only |
+| `A1b_mixed_path` | 0.307884 | 0.521113 | 0.441445 | 0.787069 | 0.121676 | ablation only |
+
+Decision:
+
+- The main improvement came from action-conditioning structure, not path-loss
+  reweighting.
+- `A0_split` is the main baseline for later H8 latent world-model comparisons.
+- `A1_path` and `A1b_mixed_path` should be retained as evidence that path
+  objectives are stable, but neither should replace A0 under the current gate.
+- Do not proceed to planner/ranking/CEM/MPC from this branch.
+- Do not proceed to A2 unless the next research goal is specifically
+  delta-dynamics supervision.
+
+Updated next-step options:
+
+- Option A: freeze `A0_split` and move to the next independent solution branch.
+- Option B: if continuing ActionCond-v1 research, run `A2_from_A0` with a very
+  small delta cosine loss. Start from A0, not from A1 or A1b, and keep the scope
+  H8-only.
+
+Recommended next step: Option A unless the next research question is explicitly
+delta-dynamics supervision.
