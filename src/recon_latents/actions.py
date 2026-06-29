@@ -28,6 +28,7 @@ ACTION_DIM_PRESETS = {
     "dyaw_only": [2],
     "dx_dyaw": [0, 2],
 }
+_TORCH_STEP_FEATURE_CACHE: dict[tuple[int, str, str], Any] = {}
 
 
 def wrap_to_pi(angle: np.ndarray) -> np.ndarray:
@@ -55,7 +56,7 @@ def derive_continuous_actions(positions: np.ndarray, yaw: np.ndarray) -> np.ndar
     return np.stack([dx_local, dy_local, delta_yaw], axis=1).astype(np.float32)
 
 
-def build_actioncond_v1_features(raw_actions: Any, horizon: int = 8) -> Any:
+def build_actioncond_v1_features(raw_actions: Any, horizon: int = 8, validate: bool = True) -> Any:
     """Build A0-split action features from raw [dx_local, dy_local, dyaw].
 
     The cumulative SE(2) pose is intentionally integrated from raw,
@@ -63,61 +64,53 @@ def build_actioncond_v1_features(raw_actions: Any, horizon: int = 8) -> Any:
     after this function.
     """
     if _is_torch_tensor(raw_actions):
-        return _build_actioncond_v1_features_torch(raw_actions, horizon)
-    return _build_actioncond_v1_features_numpy(raw_actions, horizon)
+        return _build_actioncond_v1_features_torch(raw_actions, horizon, validate)
+    return _build_actioncond_v1_features_numpy(raw_actions, horizon, validate)
 
 
-def _build_actioncond_v1_features_numpy(raw_actions: Any, horizon: int) -> np.ndarray:
+def _build_actioncond_v1_features_numpy(raw_actions: Any, horizon: int, validate: bool) -> np.ndarray:
     actions = np.asarray(raw_actions, dtype=np.float32)
-    _validate_raw_action_shape(actions, horizon)
+    _validate_raw_action_shape(actions, horizon, check_finite=validate)
     batch, steps, _ = actions.shape
-    poses = np.empty((batch, steps, 3), dtype=np.float32)
-    x = np.zeros(batch, dtype=np.float32)
-    y = np.zeros(batch, dtype=np.float32)
-    yaw = np.zeros(batch, dtype=np.float32)
-    for step in range(steps):
-        dx_local = actions[:, step, 0]
-        dy_local = actions[:, step, 1]
-        dyaw = actions[:, step, 2]
-        cos_yaw = np.cos(yaw)
-        sin_yaw = np.sin(yaw)
-        x = x + dx_local * cos_yaw - dy_local * sin_yaw
-        y = y + dx_local * sin_yaw + dy_local * cos_yaw
-        yaw = yaw + dyaw
-        poses[:, step, 0] = x
-        poses[:, step, 1] = y
-        poses[:, step, 2] = yaw
+    dx_local = actions[:, :, 0]
+    dy_local = actions[:, :, 1]
+    dyaw = actions[:, :, 2]
+    yaw_cum = np.cumsum(dyaw, axis=1, dtype=np.float32)
+    yaw_before = np.concatenate([np.zeros((batch, 1), dtype=np.float32), yaw_cum[:, :-1]], axis=1)
+    cos_yaw = np.cos(yaw_before)
+    sin_yaw = np.sin(yaw_before)
+    dx_global = dx_local * cos_yaw - dy_local * sin_yaw
+    dy_global = dx_local * sin_yaw + dy_local * cos_yaw
+    x_cum = np.cumsum(dx_global, axis=1, dtype=np.float32)
+    y_cum = np.cumsum(dy_global, axis=1, dtype=np.float32)
+    poses = np.stack([x_cum, y_cum, yaw_cum], axis=2).astype(np.float32, copy=False)
     step_features = _numpy_step_features(batch, steps)
     features = np.concatenate([actions, poses, step_features], axis=2).astype(np.float32, copy=False)
-    _validate_actioncond_v1_features(features)
+    _validate_actioncond_v1_features(features, check_finite=validate)
     return features
 
 
-def _build_actioncond_v1_features_torch(raw_actions: Any, horizon: int) -> Any:
+def _build_actioncond_v1_features_torch(raw_actions: Any, horizon: int, validate: bool) -> Any:
     import torch
 
     actions = raw_actions.to(dtype=torch.float32)
-    _validate_raw_action_shape(actions, horizon)
+    _validate_raw_action_shape(actions, horizon, check_finite=validate)
     batch, steps, _ = actions.shape
-    poses = torch.empty((batch, steps, 3), dtype=actions.dtype, device=actions.device)
-    x = torch.zeros(batch, dtype=actions.dtype, device=actions.device)
-    y = torch.zeros(batch, dtype=actions.dtype, device=actions.device)
-    yaw = torch.zeros(batch, dtype=actions.dtype, device=actions.device)
-    for step in range(steps):
-        dx_local = actions[:, step, 0]
-        dy_local = actions[:, step, 1]
-        dyaw = actions[:, step, 2]
-        cos_yaw = torch.cos(yaw)
-        sin_yaw = torch.sin(yaw)
-        x = x + dx_local * cos_yaw - dy_local * sin_yaw
-        y = y + dx_local * sin_yaw + dy_local * cos_yaw
-        yaw = yaw + dyaw
-        poses[:, step, 0] = x
-        poses[:, step, 1] = y
-        poses[:, step, 2] = yaw
+    dx_local = actions[:, :, 0]
+    dy_local = actions[:, :, 1]
+    dyaw = actions[:, :, 2]
+    yaw_cum = torch.cumsum(dyaw, dim=1)
+    yaw_before = torch.cat([torch.zeros((batch, 1), dtype=actions.dtype, device=actions.device), yaw_cum[:, :-1]], dim=1)
+    cos_yaw = torch.cos(yaw_before)
+    sin_yaw = torch.sin(yaw_before)
+    dx_global = dx_local * cos_yaw - dy_local * sin_yaw
+    dy_global = dx_local * sin_yaw + dy_local * cos_yaw
+    x_cum = torch.cumsum(dx_global, dim=1)
+    y_cum = torch.cumsum(dy_global, dim=1)
+    poses = torch.stack([x_cum, y_cum, yaw_cum], dim=2)
     step_features = _torch_step_features(batch, steps, actions.device, actions.dtype)
     features = torch.cat([actions, poses, step_features], dim=2)
-    _validate_actioncond_v1_features(features)
+    _validate_actioncond_v1_features(features, check_finite=validate)
     return features
 
 
@@ -134,22 +127,28 @@ def _numpy_step_features(batch: int, steps: int) -> np.ndarray:
 def _torch_step_features(batch: int, steps: int, device: Any, dtype: Any) -> Any:
     import torch
 
-    if steps <= 1:
-        step01 = torch.zeros(steps, device=device, dtype=dtype)
-    else:
-        step01 = torch.arange(steps, device=device, dtype=dtype) / float(steps - 1)
-    phase = (2.0 * np.pi) * step01
-    per_step = torch.stack([step01, torch.sin(phase), torch.cos(phase)], dim=1)
-    return per_step[None, :, :].expand(batch, steps, 3).contiguous()
+    key = (steps, str(device), str(dtype))
+    per_step = _TORCH_STEP_FEATURE_CACHE.get(key)
+    if per_step is None:
+        if steps <= 1:
+            step01 = torch.zeros(steps, device=device, dtype=dtype)
+        else:
+            step01 = torch.arange(steps, device=device, dtype=dtype) / float(steps - 1)
+        phase = (2.0 * np.pi) * step01
+        per_step = torch.stack([step01, torch.sin(phase), torch.cos(phase)], dim=1)[None, :, :]
+        _TORCH_STEP_FEATURE_CACHE[key] = per_step
+    return per_step.expand(batch, steps, 3)
 
 
-def _validate_raw_action_shape(actions: Any, horizon: int) -> None:
+def _validate_raw_action_shape(actions: Any, horizon: int, check_finite: bool = True) -> None:
     if actions.ndim != 3:
         raise ValueError(f"raw_actions must have shape [B, H, 3], got ndim={actions.ndim}")
     if actions.shape[1] != horizon:
         raise ValueError(f"ActionCond-v1 A0-split expects H={horizon}, got H={actions.shape[1]}")
     if actions.shape[2] != 3:
         raise ValueError(f"raw_actions must have action dim 3 [dx_local, dy_local, dyaw], got {actions.shape[2]}")
+    if not check_finite:
+        return
     if _is_torch_tensor(actions):
         import torch
 
@@ -159,12 +158,14 @@ def _validate_raw_action_shape(actions: Any, horizon: int) -> None:
         raise ValueError("raw_actions contain NaN or Inf")
 
 
-def _validate_actioncond_v1_features(features: Any) -> None:
+def _validate_actioncond_v1_features(features: Any, check_finite: bool = True) -> None:
     if features.ndim != 3 or features.shape[2] != len(ACTIONCOND_V1_FEATURE_NAMES):
         raise ValueError(
             f"ActionCond-v1 features must have shape [B, H, {len(ACTIONCOND_V1_FEATURE_NAMES)}], "
             f"got {tuple(features.shape)}"
         )
+    if not check_finite:
+        return
     if _is_torch_tensor(features):
         import torch
 

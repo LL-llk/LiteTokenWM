@@ -374,7 +374,7 @@ def prepare_a0_batch(
     z_t = batch["z_t"].to(device=device, dtype=torch.float32)
     target = batch["z_future"].to(device=device, dtype=torch.float32)
     raw_actions = batch["actions"].to(device=device, dtype=torch.float32)
-    features = build_actioncond_v1_features(raw_actions, horizon=8)
+    features = build_actioncond_v1_features(raw_actions, horizon=8, validate=False)
     actions = normalizer.transform(features)
     return z_t, actions, target
 
@@ -519,7 +519,7 @@ def prepare_record_actions(record: ModelRecord, raw_actions: torch.Tensor) -> to
     if record.kind == "e1":
         return record.normalizer.transform(raw_actions)
     if record.kind == "a0":
-        return record.normalizer.transform(build_actioncond_v1_features(raw_actions, horizon=8))
+        return record.normalizer.transform(build_actioncond_v1_features(raw_actions, horizon=8, validate=False))
     raise ValueError(f"unknown record kind: {record.kind}")
 
 
