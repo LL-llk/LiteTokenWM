@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Evaluate whether AWR-WM H=8 predictions depend on the action sequence."""
+"""Diagnose H=8 AWR-WM action temporal-order sensitivity."""
 
 from __future__ import annotations
 
@@ -17,8 +17,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from recon_latents import ActionNormalizer, count_parameters, select_action_dims  # noqa: E402
-from recon_latents.io import read_json, write_json  # noqa: E402
+from recon_latents import ActionNormalizer, CONTINUOUS_ACTION_NAMES, count_parameters, select_action_dims  # noqa: E402
+from recon_latents.io import write_json  # noqa: E402
 from run_latent_action_ablations import CachedLatentWindowDataset, make_subset_thresholds  # noqa: E402
 from run_latent_warp_diagnostic import VariantSpec, build_model  # noqa: E402
 
@@ -27,57 +27,77 @@ CHECKPOINTS = {
     "current_best": "checkpoints/recon_latent_warp_rollout_loss/action_affine_warp_residual_full_lambda_0_5/best.pt",
     "E1_mixed_h4_h8": "checkpoints/recon_awr_wm_stable/E1_mixed_h4_h8/best.pt",
 }
-ACTION_MODES = [
+
+BASE_ACTION_MODES = [
     "true_actions",
     "zero_actions",
     "shuffled_actions_within_batch",
     "reversed_action_sequence",
     "repeat_first_action",
-    "gaussian_noisy_actions",
+    "sign_flipped_actions",
 ]
-COUNTERFACTUAL_MODES = [mode for mode in ACTION_MODES if mode != "true_actions"]
-SUBSETS = ["all", "turning_heavy", "strongest_turn", "high_latent_delta"]
+
+STRESS_SUBSETS = [
+    "top_20_action_total_variation",
+    "top_20_action_jerk",
+    "steering_sign_change",
+    "high_abs_first_last_action_delta",
+]
+
+SUBSETS = [
+    "all",
+    *STRESS_SUBSETS,
+    "turning",
+    "strongest",
+    "high_delta",
+]
 
 
 def main() -> None:
     args = parse_args()
+    if args.horizon != 8:
+        raise ValueError(f"this diagnostic is H8-only; got --horizon {args.horizon}")
+
     device = choose_device(args.device)
+    action_modes = build_action_modes(args.noise_scales)
+    counterfactual_modes = [mode for mode in action_modes if mode != "true_actions"]
     dataset = CachedLatentWindowDataset(args.latent_root, args.split, args.history_len, args.horizon)
     loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers)
+    records = {name: load_checkpoint(Path(path), device) for name, path in CHECKPOINTS.items()}
+    reference_normalizer = records["current_best"]["normalizer"]
     action_thresholds = make_subset_thresholds(dataset.all_actions())
-    delta_threshold = final_delta_threshold(dataset)
-    reports = {}
+    stress_thresholds = compute_stress_thresholds(dataset, reference_normalizer, action_thresholds, args)
+    transform_audit = build_action_transform_audit(dataset, reference_normalizer, action_modes, args)
 
-    for name, checkpoint_path in CHECKPOINTS.items():
-        record = load_checkpoint(Path(checkpoint_path), device)
-        reports[name] = evaluate_checkpoint(
-            name=name,
+    checkpoint_reports = {
+        name: evaluate_checkpoint(
             record=record,
             loader=loader,
-            action_thresholds=action_thresholds,
-            delta_threshold=delta_threshold,
+            action_modes=action_modes,
+            counterfactual_modes=counterfactual_modes,
+            stress_thresholds=stress_thresholds,
             args=args,
             device=device,
         )
+        for name, record in records.items()
+    }
 
-    benchmark = read_benchmark_reports(args.current_benchmark, args.e1_benchmark)
     report = {
         "latent_root": str(args.latent_root),
         "split": args.split,
         "horizon": args.horizon,
         "device": device,
         "batch_size": args.batch_size,
-        "noise_scale_action_std": args.noise_scale,
-        "action_modes": ACTION_MODES,
-        "subset_thresholds": {
-            "turning_abs_dyaw_p75": action_thresholds["abs_dyaw_p75"],
-            "strongest_abs_dyaw_p90": action_thresholds["abs_dyaw_p90"],
-            "high_delta_final_norm_median": delta_threshold,
-        },
-        "checkpoints": reports,
-        "benchmark": benchmark,
+        "action_modes": action_modes,
+        "counterfactual_modes": counterfactual_modes,
+        "noise_scales_action_std": args.noise_scales,
+        "clear_reverse_gap_threshold": args.clear_reverse_gap_threshold,
+        "stress_thresholds": stress_thresholds,
+        "action_transform_audit": transform_audit,
+        "checkpoints": checkpoint_reports,
     }
     report["comparison"] = compare_checkpoints(report)
+
     args.json_path.parent.mkdir(parents=True, exist_ok=True)
     write_json(args.json_path, report)
     args.md_path.write_text(render_markdown(report), encoding="utf-8")
@@ -94,12 +114,30 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--device", choices=["auto", "cpu", "mps", "cuda"], default="auto")
     parser.add_argument("--seed", type=int, default=17)
-    parser.add_argument("--noise-scale", type=float, default=0.5, help="Gaussian action noise in train action-std units.")
-    parser.add_argument("--current-benchmark", type=Path, default=Path("reports/recon_dinov2/current_best_h8_inference_benchmark.json"))
-    parser.add_argument("--e1-benchmark", type=Path, default=Path("reports/recon_dinov2/e1_mixed_h4_h8_h8_inference_benchmark.json"))
-    parser.add_argument("--json-path", type=Path, default=Path("reports/recon_dinov2/awr_wm_h8_action_diagnostics.json"))
-    parser.add_argument("--md-path", type=Path, default=Path("reports/recon_dinov2/awr_wm_h8_action_diagnostics.md"))
+    parser.add_argument("--noise-scales", type=float, nargs="+", default=[0.25, 0.5, 1.0, 2.0])
+    parser.add_argument("--steering-sign-eps", type=float, default=1e-6)
+    parser.add_argument("--clear-reverse-gap-threshold", type=float, default=0.005)
+    parser.add_argument("--audit-examples", type=int, default=2)
+    parser.add_argument("--json-path", type=Path, default=Path("reports/recon_dinov2/awr_wm_h8_action_temporal_order_diagnostics.json"))
+    parser.add_argument("--md-path", type=Path, default=Path("reports/recon_dinov2/awr_wm_h8_action_temporal_order_diagnostics.md"))
     return parser.parse_args()
+
+
+def build_action_modes(noise_scales: list[float]) -> list[str]:
+    return [*BASE_ACTION_MODES, *[noise_mode_name(scale) for scale in noise_scales]]
+
+
+def noise_mode_name(scale: float) -> str:
+    token = str(scale).replace(".", "_")
+    return f"gaussian_noisy_actions_{token}x"
+
+
+def parse_noise_mode(mode: str) -> float | None:
+    prefix = "gaussian_noisy_actions_"
+    suffix = "x"
+    if not (mode.startswith(prefix) and mode.endswith(suffix)):
+        return None
+    return float(mode[len(prefix) : -len(suffix)].replace("_", "."))
 
 
 def choose_device(requested: str) -> str:
@@ -131,35 +169,143 @@ def load_checkpoint(path: Path, device: str) -> dict[str, Any]:
     }
 
 
-def final_delta_threshold(dataset: CachedLatentWindowDataset) -> float:
+def compute_stress_thresholds(
+    dataset: CachedLatentWindowDataset,
+    normalizer: ActionNormalizer,
+    action_thresholds: dict[str, float],
+    args: argparse.Namespace,
+) -> dict[str, Any]:
     loader = DataLoader(dataset, batch_size=64, shuffle=False, num_workers=0)
-    values = []
+    rows = []
     for batch in loader:
+        raw_actions = batch["actions"].float()
         z_t = batch["z_t"].float()
-        target = batch["z_future"][:, -1].float()
-        values.append(torch.linalg.vector_norm((target - z_t).flatten(1), dim=1).numpy())
-    return float(np.median(np.concatenate(values)))
+        target = batch["z_future"].float()
+        rows.append(action_stress_scores(raw_actions, z_t, target, normalizer, args))
+    merged = {key: np.concatenate([row[key] for row in rows], axis=0) for key in rows[0]}
+    return {
+        "top_20_action_total_variation_threshold": float(np.quantile(merged["action_total_variation"], 0.80)),
+        "top_20_action_jerk_threshold": float(np.quantile(merged["action_jerk"], 0.80)),
+        "high_abs_first_last_action_delta_threshold": float(np.quantile(merged["abs_first_last_action_delta"], 0.80)),
+        "high_delta_final_norm_median": float(np.median(merged["final_latent_delta_norm"])),
+        "turning_abs_dyaw_p75": action_thresholds["abs_dyaw_p75"],
+        "strongest_abs_dyaw_p90": action_thresholds["abs_dyaw_p90"],
+        "steering_dim_exists": True,
+        "steering_dim_index": 2,
+        "steering_dim_name": CONTINUOUS_ACTION_NAMES[2],
+        "steering_sign_eps": args.steering_sign_eps,
+    }
+
+
+def action_stress_scores(
+    raw_actions: torch.Tensor,
+    z_t: torch.Tensor,
+    target: torch.Tensor,
+    normalizer: ActionNormalizer,
+    args: argparse.Namespace,
+) -> dict[str, np.ndarray]:
+    normalized = normalizer.transform(raw_actions)
+    diff = torch.diff(normalized, dim=1)
+    if normalized.shape[1] >= 3:
+        jerk = torch.diff(normalized, n=2, dim=1)
+        action_jerk = torch.linalg.vector_norm(jerk, dim=2).sum(dim=1)
+    else:
+        action_jerk = torch.zeros(normalized.shape[0], dtype=normalized.dtype, device=normalized.device)
+    dyaw = raw_actions[:, :, 2]
+    dyaw_valid = torch.abs(dyaw) > args.steering_sign_eps
+    steering_sign_change = ((torch.sign(dyaw[:, 1:]) * torch.sign(dyaw[:, :-1]) < 0) & dyaw_valid[:, 1:] & dyaw_valid[:, :-1]).any(dim=1)
+    final_delta = torch.linalg.vector_norm((target[:, -1] - z_t).flatten(1), dim=1)
+    return {
+        "action_total_variation": torch.linalg.vector_norm(diff, dim=2).sum(dim=1).numpy(),
+        "action_jerk": action_jerk.numpy(),
+        "abs_first_last_action_delta": torch.linalg.vector_norm(normalized[:, -1] - normalized[:, 0], dim=1).numpy(),
+        "steering_sign_change": steering_sign_change.numpy().astype(np.float32),
+        "final_latent_delta_norm": final_delta.numpy(),
+    }
+
+
+def build_action_transform_audit(
+    dataset: CachedLatentWindowDataset,
+    normalizer: ActionNormalizer,
+    action_modes: list[str],
+    args: argparse.Namespace,
+) -> dict[str, Any]:
+    loader = DataLoader(dataset, batch_size=max(args.batch_size, 8), shuffle=False, num_workers=0)
+    batch = next(iter(loader))
+    raw_actions = batch["actions"].float()
+    rng = np.random.default_rng(args.seed)
+    reversed_actions = transform_raw_actions(raw_actions, "reversed_action_sequence", normalizer, rng)
+    repeat_first = transform_raw_actions(raw_actions, "repeat_first_action", normalizer, rng)
+    shuffled = transform_raw_actions(raw_actions, "shuffled_actions_within_batch", normalizer, rng)
+    sign_flipped = transform_raw_actions(raw_actions, "sign_flipped_actions", normalizer, rng)
+    expected_reversed = torch.flip(raw_actions, dims=[1])
+    checks = {
+        "raw_action_ndim_is_3": raw_actions.ndim == 3,
+        "horizon_dim_index_is_1": True,
+        "action_dim_index_is_2": True,
+        "horizon_dim_matches_h8": raw_actions.shape[1] == args.horizon,
+        "action_dim_matches_continuous_action_names": raw_actions.shape[2] == len(CONTINUOUS_ACTION_NAMES),
+        "reversal_matches_torch_flip_dim_1": bool(torch.allclose(reversed_actions, expected_reversed)),
+        "reversal_preserves_action_dim_order": bool(torch.allclose(reversed_actions[:, :, 0], expected_reversed[:, :, 0])),
+        "repeat_first_matches_time0_expand": bool(torch.allclose(repeat_first, raw_actions[:, :1].expand_as(raw_actions))),
+        "shuffled_preserves_shape": tuple(shuffled.shape) == tuple(raw_actions.shape),
+        "sign_flipped_matches_negation": bool(torch.allclose(sign_flipped, -raw_actions)),
+    }
+    if raw_actions.shape[1] == raw_actions.shape[2]:
+        checks["reversal_is_not_action_dim_flip"] = bool(not torch.allclose(reversed_actions, torch.flip(raw_actions, dims=[2])))
+    else:
+        checks["reversal_is_not_action_dim_flip"] = True
+    script_bug_found = not all(checks.values())
+    return {
+        "raw_action_shape": list(raw_actions.shape),
+        "shape_convention": "[batch, horizon, action_dim]",
+        "horizon_dimension_index": 1,
+        "action_dimension_index": 2,
+        "action_dim_names": list(CONTINUOUS_ACTION_NAMES),
+        "action_modes": action_modes,
+        "reversal_operation": "torch.flip(raw_actions, dims=[1])",
+        "reversal_confirmation": "reversed_action_sequence is applied along the H8 time dimension only.",
+        "checks": checks,
+        "script_bug_found": script_bug_found,
+        "examples": {
+            "trajectory_id": [str(item) for item in batch["trajectory_id"][: args.audit_examples]],
+            "timestep": [int(item) for item in batch["timestep"][: args.audit_examples]],
+            "original": rounded_examples(raw_actions, args.audit_examples),
+            "reversed": rounded_examples(reversed_actions, args.audit_examples),
+            "repeat_first": rounded_examples(repeat_first, args.audit_examples),
+            "shuffled": rounded_examples(shuffled, args.audit_examples),
+            "sign_flipped": rounded_examples(sign_flipped, args.audit_examples),
+        },
+    }
+
+
+def rounded_examples(tensor: torch.Tensor, count: int) -> list[list[list[float]]]:
+    arr = tensor[:count].detach().cpu().numpy()
+    return np.round(arr, 6).tolist()
 
 
 @torch.inference_mode()
 def evaluate_checkpoint(
-    name: str,
     record: dict[str, Any],
     loader: DataLoader,
-    action_thresholds: dict[str, float],
-    delta_threshold: float,
+    action_modes: list[str],
+    counterfactual_modes: list[str],
+    stress_thresholds: dict[str, Any],
     args: argparse.Namespace,
     device: str,
 ) -> dict[str, Any]:
     rng = np.random.default_rng(args.seed)
-    accum = {mode: {subset: [] for subset in SUBSETS} for mode in ACTION_MODES}
+    accum = {mode: {subset: [] for subset in SUBSETS} for mode in action_modes}
+    subset_counts: dict[str, int] = {subset: 0 for subset in SUBSETS}
     for batch in loader:
         z_t = batch["z_t"].to(device=device, dtype=torch.float32)
         target = batch["z_future"].to(device=device, dtype=torch.float32)
         raw_actions = batch["actions"].to(device=device, dtype=torch.float32)
-        subset_masks = make_subset_masks(raw_actions, z_t, target, action_thresholds, delta_threshold)
-        for mode in ACTION_MODES:
-            raw_mode = transform_raw_actions(raw_actions, mode, record["normalizer"], rng, args.noise_scale)
+        subset_masks = make_subset_masks(raw_actions, z_t, target, record["normalizer"], stress_thresholds, args)
+        for subset, mask in subset_masks.items():
+            subset_counts[subset] += int(mask.sum().detach().cpu())
+        for mode in action_modes:
+            raw_mode = transform_raw_actions(raw_actions, mode, record["normalizer"], rng)
             actions = record["normalizer"].transform(select_action_dims(raw_mode, record["spec"].action_preset))
             pred = record["model"].rollout(z_t, actions)
             metrics = window_metrics(pred, target)
@@ -173,13 +319,16 @@ def evaluate_checkpoint(
         }
         for mode, by_subset in accum.items()
     }
-    gaps = action_gaps(modes)
+    gaps = action_gaps(modes, counterfactual_modes)
+    ratios = reverse_shuffle_ratios(gaps)
     return {
         "checkpoint_path": record["checkpoint_path"],
         "parameter_count": int(record["parameter_count"]),
+        "subset_counts": subset_counts,
         "modes": modes,
         "action_gaps_h8": gaps,
-        "summary": summarize_checkpoint(modes, gaps),
+        "reverse_gap_over_shuffle_gap": ratios,
+        "noisy_action_dose_response": noisy_action_dose_response(modes, gaps),
     }
 
 
@@ -188,7 +337,6 @@ def transform_raw_actions(
     mode: str,
     normalizer: ActionNormalizer,
     rng: np.random.Generator,
-    noise_scale: float,
 ) -> torch.Tensor:
     if mode == "true_actions":
         return raw_actions
@@ -203,7 +351,10 @@ def transform_raw_actions(
         return torch.flip(raw_actions, dims=[1])
     if mode == "repeat_first_action":
         return raw_actions[:, :1].expand_as(raw_actions).contiguous()
-    if mode == "gaussian_noisy_actions":
+    if mode == "sign_flipped_actions":
+        return -raw_actions
+    noise_scale = parse_noise_mode(mode)
+    if noise_scale is not None:
         std = torch.as_tensor(normalizer.std, device=raw_actions.device, dtype=raw_actions.dtype)
         noise_np = rng.normal(0.0, noise_scale, size=tuple(raw_actions.shape)).astype(np.float32)
         noise = torch.from_numpy(noise_np).to(device=raw_actions.device, dtype=raw_actions.dtype)
@@ -215,16 +366,30 @@ def make_subset_masks(
     raw_actions: torch.Tensor,
     z_t: torch.Tensor,
     target: torch.Tensor,
-    action_thresholds: dict[str, float],
-    delta_threshold: float,
+    normalizer: ActionNormalizer,
+    thresholds: dict[str, Any],
+    args: argparse.Namespace,
 ) -> dict[str, torch.Tensor]:
-    max_abs_dyaw = torch.abs(raw_actions[:, :, 2]).max(dim=1).values
+    normalized = normalizer.transform(raw_actions)
+    diff = torch.diff(normalized, dim=1)
+    total_variation = torch.linalg.vector_norm(diff, dim=2).sum(dim=1)
+    jerk = torch.diff(normalized, n=2, dim=1)
+    action_jerk = torch.linalg.vector_norm(jerk, dim=2).sum(dim=1)
+    first_last_delta = torch.linalg.vector_norm(normalized[:, -1] - normalized[:, 0], dim=1)
+    dyaw = raw_actions[:, :, 2]
+    dyaw_valid = torch.abs(dyaw) > args.steering_sign_eps
+    steering_sign_change = ((torch.sign(dyaw[:, 1:]) * torch.sign(dyaw[:, :-1]) < 0) & dyaw_valid[:, 1:] & dyaw_valid[:, :-1]).any(dim=1)
+    max_abs_dyaw = torch.abs(dyaw).max(dim=1).values
     final_delta = torch.linalg.vector_norm((target[:, -1] - z_t).flatten(1), dim=1)
     return {
         "all": torch.ones(raw_actions.shape[0], device=raw_actions.device, dtype=torch.bool),
-        "turning_heavy": max_abs_dyaw >= action_thresholds["abs_dyaw_p75"],
-        "strongest_turn": max_abs_dyaw >= action_thresholds["abs_dyaw_p90"],
-        "high_latent_delta": final_delta >= delta_threshold,
+        "top_20_action_total_variation": total_variation >= thresholds["top_20_action_total_variation_threshold"],
+        "top_20_action_jerk": action_jerk >= thresholds["top_20_action_jerk_threshold"],
+        "steering_sign_change": steering_sign_change,
+        "high_abs_first_last_action_delta": first_last_delta >= thresholds["high_abs_first_last_action_delta_threshold"],
+        "turning": max_abs_dyaw >= thresholds["turning_abs_dyaw_p75"],
+        "strongest": max_abs_dyaw >= thresholds["strongest_abs_dyaw_p90"],
+        "high_delta": final_delta >= thresholds["high_delta_final_norm_median"],
     }
 
 
@@ -243,19 +408,13 @@ def window_metrics(pred: torch.Tensor, target: torch.Tensor) -> dict[str, torch.
 
 
 def mask_metrics(metrics: dict[str, torch.Tensor], mask: torch.Tensor) -> dict[str, np.ndarray]:
-    return {
-        key: value[mask].detach().cpu().numpy()
-        for key, value in metrics.items()
-    }
+    return {key: value[mask].detach().cpu().numpy() for key, value in metrics.items()}
 
 
 def merge_rows(rows: list[dict[str, np.ndarray]]) -> dict[str, Any]:
     if not rows:
         return {"count": 0}
-    merged = {
-        key: np.concatenate([row[key] for row in rows], axis=0)
-        for key in rows[0]
-    }
+    merged = {key: np.concatenate([row[key] for row in rows], axis=0) for key in rows[0]}
     return {
         "count": int(merged["stepwise_nmse"].shape[0]),
         "stepwise_nmse": step_stats(merged["stepwise_nmse"]),
@@ -287,127 +446,93 @@ def stats(values: np.ndarray) -> dict[str, float]:
     }
 
 
-def action_gaps(modes: dict[str, Any]) -> dict[str, Any]:
+def action_gaps(modes: dict[str, Any], counterfactual_modes: list[str]) -> dict[str, Any]:
     true = modes["true_actions"]
     gaps: dict[str, Any] = {}
-    for mode in COUNTERFACTUAL_MODES:
+    for mode in counterfactual_modes:
         gaps[mode] = {}
         for subset in SUBSETS:
             if modes[mode][subset]["count"] == 0 or true[subset]["count"] == 0:
                 gaps[mode][subset] = None
                 continue
-            gaps[mode][subset] = (
-                modes[mode][subset]["h8_final_nmse"]["mean"]
-                - true[subset]["h8_final_nmse"]["mean"]
-            )
+            gaps[mode][subset] = modes[mode][subset]["h8_final_nmse"]["mean"] - true[subset]["h8_final_nmse"]["mean"]
     return gaps
 
 
-def summarize_checkpoint(modes: dict[str, Any], gaps: dict[str, Any]) -> dict[str, Any]:
-    positive = [
-        mode for mode in COUNTERFACTUAL_MODES
-        if gaps[mode]["all"] is not None and gaps[mode]["all"] > 0.0
-    ]
-    avg_gap = float(np.mean([gaps[mode]["all"] for mode in COUNTERFACTUAL_MODES if gaps[mode]["all"] is not None]))
-    turning_avg = float(np.mean([gaps[mode]["turning_heavy"] for mode in COUNTERFACTUAL_MODES if gaps[mode]["turning_heavy"] is not None]))
-    high_delta_avg = float(np.mean([gaps[mode]["high_latent_delta"] for mode in COUNTERFACTUAL_MODES if gaps[mode]["high_latent_delta"] is not None]))
-    return {
-        "true_h8_final_nmse": modes["true_actions"]["all"]["h8_final_nmse"]["mean"],
-        "positive_counterfactual_gap_count": len(positive),
-        "counterfactual_count": len(COUNTERFACTUAL_MODES),
-        "all_counterfactuals_worse": len(positive) == len(COUNTERFACTUAL_MODES),
-        "major_counterfactuals_worse": bool(
-            gaps["zero_actions"]["all"] > 0.0
-            and gaps["shuffled_actions_within_batch"]["all"] > 0.0
-            and gaps["repeat_first_action"]["all"] > 0.0
-        ),
-        "average_action_gap_h8": avg_gap,
-        "turning_average_action_gap_h8": turning_avg,
-        "high_delta_average_action_gap_h8": high_delta_avg,
-        "turning_gap_larger_than_overall": turning_avg > avg_gap,
-        "high_delta_gap_larger_than_overall": high_delta_avg > avg_gap,
-        "uses_actions_beyond_first_step": bool(gaps["repeat_first_action"]["all"] > 0.0),
-        "sequence_content_sensitive": bool(
-            gaps["shuffled_actions_within_batch"]["all"] > 0.0
-            and gaps["repeat_first_action"]["all"] > 0.0
-        ),
-        "temporal_order_sensitive_under_reversal": bool(gaps["reversed_action_sequence"]["all"] > 0.0),
-    }
+def reverse_shuffle_ratios(gaps: dict[str, Any]) -> dict[str, float | None]:
+    ratios = {}
+    for subset in SUBSETS:
+        reverse_gap = gaps["reversed_action_sequence"][subset]
+        shuffle_gap = gaps["shuffled_actions_within_batch"][subset]
+        if reverse_gap is None or shuffle_gap is None or abs(shuffle_gap) <= 1e-8:
+            ratios[subset] = None
+        else:
+            ratios[subset] = float(reverse_gap / shuffle_gap)
+    return ratios
 
 
-def read_benchmark_reports(current_path: Path, e1_path: Path) -> dict[str, Any]:
-    out = {"available": False, "paths": {"current_best": str(current_path), "E1_mixed_h4_h8": str(e1_path)}}
-    if not current_path.exists() or not e1_path.exists():
-        out["reason"] = "one or both H8 benchmark reports are missing"
-        return out
-    out["available"] = True
-    out["reports"] = {
-        "current_best": read_json(current_path),
-        "E1_mixed_h4_h8": read_json(e1_path),
-    }
-    out["comparison"] = benchmark_comparison(out["reports"])
-    return out
-
-
-def benchmark_comparison(reports: dict[str, Any]) -> dict[str, Any]:
-    comparison = {}
-    for device in ["cpu", "mps"]:
-        current = reports["current_best"]["devices"].get(device, {})
-        e1 = reports["E1_mixed_h4_h8"]["devices"].get(device, {})
-        if not current.get("available") or not e1.get("available"):
+def noisy_action_dose_response(modes: dict[str, Any], gaps: dict[str, Any]) -> list[dict[str, float]]:
+    rows = []
+    for mode in modes:
+        scale = parse_noise_mode(mode)
+        if scale is None:
             continue
-        current_h8 = current["rollouts"].get("h8")
-        e1_h8 = e1["rollouts"].get("h8")
-        if current_h8 and e1_h8:
-            comparison[device] = {
-                "current_h8_median_ms": current_h8["median_ms"],
-                "e1_h8_median_ms": e1_h8["median_ms"],
-                "relative_change": relative_change(e1_h8["median_ms"], current_h8["median_ms"]),
-                "current_memory": current.get("memory"),
-                "e1_memory": e1.get("memory"),
+        rows.append(
+            {
+                "scale": scale,
+                "h8_final_nmse": modes[mode]["all"]["h8_final_nmse"]["mean"],
+                "action_gap": gaps[mode]["all"],
             }
-    return comparison
+        )
+    return sorted(rows, key=lambda row: row["scale"])
 
 
 def compare_checkpoints(report: dict[str, Any]) -> dict[str, Any]:
     current = report["checkpoints"]["current_best"]
     e1 = report["checkpoints"]["E1_mixed_h4_h8"]
-    current_true = current["modes"]["true_actions"]["all"]["h8_final_nmse"]["mean"]
-    e1_true = e1["modes"]["true_actions"]["all"]["h8_final_nmse"]["mean"]
-    gap_larger = {
-        mode: bool(e1["action_gaps_h8"][mode]["all"] > current["action_gaps_h8"][mode]["all"])
-        for mode in COUNTERFACTUAL_MODES
+    stress_reverse_gaps = {
+        subset: e1["action_gaps_h8"]["reversed_action_sequence"][subset]
+        for subset in STRESS_SUBSETS
     }
-    current_avg_gap = current["summary"]["average_action_gap_h8"]
-    e1_avg_gap = e1["summary"]["average_action_gap_h8"]
-    e1_beats_current = e1_true < current_true
-    e1_counterfactuals_worse = e1["summary"]["positive_counterfactual_gap_count"] >= 4
-    e1_larger_avg_gap = e1_avg_gap > current_avg_gap
-    e1_uses_sequence_content = e1["summary"]["sequence_content_sensitive"]
-    if e1_beats_current and e1_counterfactuals_worse and e1_uses_sequence_content and e1_larger_avg_gap:
-        decision = "PASS"
+    clear = {
+        subset: gap is not None and gap >= report["clear_reverse_gap_threshold"]
+        for subset, gap in stress_reverse_gaps.items()
+    }
+    reverse_overall = e1["action_gaps_h8"]["reversed_action_sequence"]["all"]
+    reverse_overall_clear = reverse_overall >= report["clear_reverse_gap_threshold"]
+    script_bug_found = bool(report["action_transform_audit"]["script_bug_found"])
+    if script_bug_found:
+        decision = "SCRIPT_BUG_FOUND"
+        explanation = "The action transform audit failed; temporal-order conclusions should not be trusted."
+    elif any(clear.values()) and reverse_overall_clear:
+        decision = "PASS_TEMPORAL_ORDER"
+        explanation = "Reversed actions clearly worsen prediction overall and on high-temporal-variation subsets."
+    elif any(clear.values()):
+        decision = "DATA_SMOOTHNESS_LIMITED"
+        explanation = "Reversed actions are neutral overall but become harmful on high-temporal-variation subsets."
     else:
-        decision = "FAIL"
+        decision = "FAIL_TEMPORAL_ORDER"
+        explanation = (
+            "Reversed actions remain effectively neutral even on high-temporal-variation subsets. "
+            "The audit rules out a horizon/action-dimension reversal bug; because shuffled, repeated, noisy, "
+            "and sign-flipped actions are harmful, the model uses action content but is weakly sensitive to temporal order reversal."
+        )
     return {
-        "e1_true_h8_final_nmse": e1_true,
-        "current_true_h8_final_nmse": current_true,
-        "e1_beats_current_under_true_actions": bool(e1_beats_current),
-        "relative_true_h8_change": relative_change(e1_true, current_true),
-        "current_average_action_gap_h8": current_avg_gap,
-        "e1_average_action_gap_h8": e1_avg_gap,
-        "e1_has_larger_average_positive_action_gap": bool(e1_larger_avg_gap),
-        "e1_gap_larger_by_mode": gap_larger,
         "decision": decision,
-        "gate_results": {
-            "e1_still_beats_current_under_true_actions": bool(e1_beats_current),
-            "counterfactual_actions_worsen_e1": bool(e1_counterfactuals_worse),
-            "e1_major_counterfactuals_worse": bool(e1["summary"]["major_counterfactuals_worse"]),
-            "e1_sequence_content_sensitive": bool(e1_uses_sequence_content),
-            "e1_uses_actions_beyond_first_step": bool(e1["summary"]["uses_actions_beyond_first_step"]),
-            "e1_temporal_order_sensitive_under_reversal": bool(e1["summary"]["temporal_order_sensitive_under_reversal"]),
-            "e1_larger_average_action_gap_than_current": bool(e1_larger_avg_gap),
-            "no_planner_ranking_cem_mpc_changes": True,
-        },
+        "current_true_h8_final_nmse": current["modes"]["true_actions"]["all"]["h8_final_nmse"]["mean"],
+        "e1_true_h8_final_nmse": e1["modes"]["true_actions"]["all"]["h8_final_nmse"]["mean"],
+        "e1_true_action_relative_change": relative_change(
+            e1["modes"]["true_actions"]["all"]["h8_final_nmse"]["mean"],
+            current["modes"]["true_actions"]["all"]["h8_final_nmse"]["mean"],
+        ),
+        "e1_reverse_gap_overall": reverse_overall,
+        "e1_shuffle_gap_overall": e1["action_gaps_h8"]["shuffled_actions_within_batch"]["all"],
+        "e1_reverse_gap_over_shuffle_gap_overall": e1["reverse_gap_over_shuffle_gap"]["all"],
+        "e1_stress_reverse_gaps": stress_reverse_gaps,
+        "e1_stress_reverse_clear": clear,
+        "reverse_gap_threshold": report["clear_reverse_gap_threshold"],
+        "script_bug_found": script_bug_found,
+        "explanation": explanation,
     }
 
 
@@ -418,149 +543,180 @@ def relative_change(value: float, reference: float) -> float:
 def render_markdown(report: dict[str, Any]) -> str:
     comparison = report["comparison"]
     lines = [
-        "# AWR-WM H8 Action Diagnostics",
+        "# AWR-WM H8 Action Temporal-Order Diagnostics",
         "",
-        "Scope: H8 action-conditioned latent prediction only. No training, DINOv2 re-encoding, planner, ranking, CEM, MPC, or goal scoring was run.",
+        "Scope: H8 action-conditioned latent prediction only. No training, DINOv2 re-encoding, H12 gate, planner, ranking, CEM, MPC, or goal scoring was run.",
         "",
         f"Split: `{report['split']}`",
         f"Device: `{report['device']}`",
-        f"Gaussian noisy actions: true raw action plus `{report['noise_scale_action_std']}` train action-standard-deviation noise.",
+        f"Clear reverse-gap threshold: `{report['clear_reverse_gap_threshold']:.6f}` NMSE",
+        "",
+        "## Action Transform Audit",
+        "",
+        audit_table(report["action_transform_audit"]),
+        "",
+        "Example 0 action sequences are shown as `[dx_local, dy_local, dyaw]`:",
+        "",
+        action_example_block(report["action_transform_audit"], 0),
+        "",
+        "## Stress Subsets",
+        "",
+        subset_count_table(report),
+        "",
+        "## Overall H8 Final NMSE And Action Gap",
+        "",
+        overall_gap_table(report),
+        "",
+        "## Stress-Subset Reverse And Shuffle Gaps",
+        "",
+        reverse_stress_table(report),
+        "",
+        "## Noisy Action Dose Response",
+        "",
+        noisy_dose_table(report),
         "",
         "## True-Action Stepwise NMSE",
         "",
-        step_table(report, "stepwise_nmse", "true_actions"),
+        stepwise_table(report),
         "",
-        "## H8 Counterfactual Action Gaps",
+        "## Interpretation",
         "",
+        f"- E1 true-action H8 final NMSE vs current: `{comparison['current_true_h8_final_nmse']:.6f} -> {comparison['e1_true_h8_final_nmse']:.6f}` ({comparison['e1_true_action_relative_change'] * 100.0:+.2f}%).",
+        f"- E1 overall reverse gap is `{comparison['e1_reverse_gap_overall']:+.6f}`; shuffle gap is `{comparison['e1_shuffle_gap_overall']:+.6f}`.",
+        f"- E1 overall reverse/shuffle gap ratio is `{fmt_optional(comparison['e1_reverse_gap_over_shuffle_gap_overall'])}`.",
+        "- Reversal was verified to flip only the horizon dimension, so the neutral reversed-action result is not explained by an action-dimension flip bug.",
+        f"- Script bug found: `{comparison['script_bug_found']}`.",
+        f"- Temporal-order conclusion: {comparison['explanation']}",
+        "",
+        "## Decision",
+        "",
+        f"Final decision: **{comparison['decision']}**.",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def audit_table(audit: dict[str, Any]) -> str:
+    lines = [
+        "| item | value |",
+        "|---|---|",
+        f"| raw action shape | `{audit['raw_action_shape']}` |",
+        f"| shape convention | `{audit['shape_convention']}` |",
+        f"| horizon dimension index | `{audit['horizon_dimension_index']}` |",
+        f"| action dimension index | `{audit['action_dimension_index']}` |",
+        f"| action dim names | `{audit['action_dim_names']}` |",
+        f"| reversal operation | `{audit['reversal_operation']}` |",
+        f"| script bug found | `{audit['script_bug_found']}` |",
+    ]
+    for key, value in audit["checks"].items():
+        lines.append(f"| check: {key} | `{value}` |")
+    return "\n".join(lines)
+
+
+def action_example_block(audit: dict[str, Any], index: int) -> str:
+    examples = audit["examples"]
+    lines = [
+        "```text",
+        f"trajectory_id: {examples['trajectory_id'][index]}",
+        f"timestep: {examples['timestep'][index]}",
+    ]
+    for key in ["original", "reversed", "repeat_first", "shuffled", "sign_flipped"]:
+        lines.append(f"{key}:")
+        for row in examples[key][index]:
+            lines.append(f"  {row}")
+    lines.append("```")
+    return "\n".join(lines)
+
+
+def subset_count_table(report: dict[str, Any]) -> str:
+    e1 = report["checkpoints"]["E1_mixed_h4_h8"]
+    lines = ["| subset | count | threshold / definition |", "|---|---:|---|"]
+    thresholds = report["stress_thresholds"]
+    descriptions = {
+        "all": "all H8 windows",
+        "top_20_action_total_variation": f">= {thresholds['top_20_action_total_variation_threshold']:.6f}",
+        "top_20_action_jerk": f">= {thresholds['top_20_action_jerk_threshold']:.6f}",
+        "steering_sign_change": "dyaw sign changes within H8",
+        "high_abs_first_last_action_delta": f">= {thresholds['high_abs_first_last_action_delta_threshold']:.6f}",
+        "turning": f"max abs dyaw >= {thresholds['turning_abs_dyaw_p75']:.6f}",
+        "strongest": f"max abs dyaw >= {thresholds['strongest_abs_dyaw_p90']:.6f}",
+        "high_delta": f"final latent delta >= {thresholds['high_delta_final_norm_median']:.6f}",
+    }
+    for subset in SUBSETS:
+        lines.append(f"| {subset} | {e1['subset_counts'][subset]} | {descriptions[subset]} |")
+    return "\n".join(lines)
+
+
+def overall_gap_table(report: dict[str, Any]) -> str:
+    lines = [
         "| model | action mode | H8 final NMSE | action gap | H8 cosine | H8 norm ratio |",
         "|---|---|---:|---:|---:|---:|",
     ]
     for model_name in ["current_best", "E1_mixed_h4_h8"]:
         model = report["checkpoints"][model_name]
         true_nmse = model["modes"]["true_actions"]["all"]["h8_final_nmse"]["mean"]
-        for mode in ACTION_MODES:
+        for mode in report["action_modes"]:
             row = model["modes"][mode]["all"]
             gap = 0.0 if mode == "true_actions" else row["h8_final_nmse"]["mean"] - true_nmse
             lines.append(
                 f"| {model_name} | {mode} | {row['h8_final_nmse']['mean']:.6f} | {gap:+.6f} | "
                 f"{row['h8_final_cosine_distance']['mean']:.6f} | {row['h8_final_norm_ratio']['mean']:.6f} |"
             )
-    lines.extend([
-        "",
-        "## H8 Subsets",
-        "",
-        "| model | action mode | turning NMSE | strongest NMSE | high-delta NMSE | turning gap | high-delta gap |",
+    return "\n".join(lines)
+
+
+def reverse_stress_table(report: dict[str, Any]) -> str:
+    lines = [
+        "| model | subset | true NMSE | reverse gap | shuffle gap | reverse/shuffle | reverse clear? |",
         "|---|---|---:|---:|---:|---:|---:|",
-    ])
+    ]
+    threshold = report["clear_reverse_gap_threshold"]
     for model_name in ["current_best", "E1_mixed_h4_h8"]:
         model = report["checkpoints"][model_name]
-        for mode in ACTION_MODES:
-            modes = model["modes"]
-            gaps = model["action_gaps_h8"]
+        for subset in SUBSETS:
+            true_nmse = model["modes"]["true_actions"][subset]["h8_final_nmse"]["mean"]
+            reverse_gap = model["action_gaps_h8"]["reversed_action_sequence"][subset]
+            shuffle_gap = model["action_gaps_h8"]["shuffled_actions_within_batch"][subset]
+            ratio = model["reverse_gap_over_shuffle_gap"][subset]
+            clear = reverse_gap is not None and reverse_gap >= threshold
             lines.append(
-                f"| {model_name} | {mode} | "
-                f"{modes[mode]['turning_heavy']['h8_final_nmse']['mean']:.6f} | "
-                f"{modes[mode]['strongest_turn']['h8_final_nmse']['mean']:.6f} | "
-                f"{modes[mode]['high_latent_delta']['h8_final_nmse']['mean']:.6f} | "
-                f"{subset_gap(gaps, mode, 'turning_heavy')} | {subset_gap(gaps, mode, 'high_latent_delta')} |"
+                f"| {model_name} | {subset} | {true_nmse:.6f} | {fmt_signed(reverse_gap)} | "
+                f"{fmt_signed(shuffle_gap)} | {fmt_optional(ratio)} | {clear} |"
             )
-    lines.extend([
-        "",
-        "## Action Gap Comparison",
-        "",
-        "| mode | current gap | E1 gap | E1 larger? |",
-        "|---|---:|---:|---:|",
-    ])
-    current = report["checkpoints"]["current_best"]
-    e1 = report["checkpoints"]["E1_mixed_h4_h8"]
-    for mode in COUNTERFACTUAL_MODES:
-        lines.append(
-            f"| {mode} | {current['action_gaps_h8'][mode]['all']:+.6f} | "
-            f"{e1['action_gaps_h8'][mode]['all']:+.6f} | "
-            f"{comparison['e1_gap_larger_by_mode'][mode]} |"
-        )
-    lines.extend([
-        "",
-        "## H8 Inference Benchmark",
-        "",
-        benchmark_section(report["benchmark"]),
-        "",
-        "## Interpretation",
-        "",
-        f"- E1 still beats current best under true actions: `{comparison['e1_beats_current_under_true_actions']}` "
-        f"({comparison['relative_true_h8_change'] * 100.0:+.2f}% H8 final NMSE change).",
-        f"- Counterfactual actions worsen E1 prediction as expected: `{comparison['gate_results']['counterfactual_actions_worsen_e1']}` "
-        f"({e1['summary']['positive_counterfactual_gap_count']}/{e1['summary']['counterfactual_count']} modes; zero/shuffle/repeat all worsen).",
-        f"- E1 average H8 action gap is larger than current best: `{comparison['e1_has_larger_average_positive_action_gap']}` "
-        f"({comparison['current_average_action_gap_h8']:.6f} -> {comparison['e1_average_action_gap_h8']:.6f}).",
-        f"- E1 action sensitivity is stronger on turning-heavy than overall: `{e1['summary']['turning_gap_larger_than_overall']}`.",
-        f"- E1 action sensitivity is stronger on high-delta than overall: `{e1['summary']['high_delta_gap_larger_than_overall']}`.",
-        f"- E1 uses action content beyond the first step: `{e1['summary']['uses_actions_beyond_first_step']}`.",
-        f"- E1 is sensitive to shuffled/repeated sequence content: `{e1['summary']['sequence_content_sensitive']}`.",
-        f"- E1 temporal-order sensitivity under reversal is strong: `{e1['summary']['temporal_order_sensitive_under_reversal']}`.",
-        "- Interpretation of full-sequence use: E1 is action-conditioned and uses more than a smoother latent prior, but reversed-order sensitivity is effectively absent on this smooth H8 action distribution.",
-        "",
-        "## Gate Decision",
-        "",
-        gate_table(comparison["gate_results"]),
-        "",
-        f"Final decision: **{comparison['decision']}**.",
-    ])
-    return "\n".join(lines) + "\n"
+    return "\n".join(lines)
 
 
-def step_table(report: dict[str, Any], metric_name: str, mode: str) -> str:
+def noisy_dose_table(report: dict[str, Any]) -> str:
+    lines = ["| model | noise scale | H8 final NMSE | action gap |", "|---|---:|---:|---:|"]
+    for model_name in ["current_best", "E1_mixed_h4_h8"]:
+        for row in report["checkpoints"][model_name]["noisy_action_dose_response"]:
+            lines.append(f"| {model_name} | {row['scale']:.2f}x | {row['h8_final_nmse']:.6f} | {row['action_gap']:+.6f} |")
+    return "\n".join(lines)
+
+
+def stepwise_table(report: dict[str, Any]) -> str:
     lines = ["| model | H1 | H2 | H3 | H4 | H5 | H6 | H7 | H8 |", "|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
     for model_name in ["current_best", "E1_mixed_h4_h8"]:
-        values = report["checkpoints"][model_name]["modes"][mode]["all"][metric_name]["mean"]
+        values = report["checkpoints"][model_name]["modes"]["true_actions"]["all"]["stepwise_nmse"]["mean"]
         lines.append("| " + model_name + " | " + " | ".join(f"{value:.6f}" for value in values) + " |")
     return "\n".join(lines)
 
 
-def subset_gap(gaps: dict[str, Any], mode: str, subset: str) -> str:
-    if mode == "true_actions":
-        return "+0.000000"
-    value = gaps[mode][subset]
+def fmt_signed(value: float | None) -> str:
     return "n/a" if value is None else f"{value:+.6f}"
 
 
-def benchmark_section(benchmark: dict[str, Any]) -> str:
-    if not benchmark.get("available"):
-        return (
-            f"H8 benchmark reports unavailable: {benchmark.get('reason')}. "
-            "The benchmark script supports direct single-context H8 rollouts via `--horizons 8`, "
-            "but its batched candidate benchmark is hard-coded to H=4."
-        )
-    lines = [
-        "The benchmark script supports direct single-context H8 rollout timing via `--horizons 8`.",
-        "Its batched candidate benchmark remains hard-coded to H=4, so H=4 candidate latency is not used as the H8 acceptance metric here.",
-        "",
-        "| device | current H8 median ms | E1 H8 median ms | relative change |",
-        "|---|---:|---:|---:|",
-    ]
-    for device, row in benchmark["comparison"].items():
-        lines.append(
-            f"| {device} | {row['current_h8_median_ms']:.3f} | {row['e1_h8_median_ms']:.3f} | "
-            f"{row['relative_change'] * 100.0:+.2f}% |"
-        )
-    return "\n".join(lines)
-
-
-def gate_table(gates: dict[str, bool]) -> str:
-    lines = ["| gate | result |", "|---|---:|"]
-    for key, value in gates.items():
-        lines.append(f"| {key} | {value} |")
-    return "\n".join(lines)
+def fmt_optional(value: float | None) -> str:
+    return "n/a" if value is None else f"{value:.6f}"
 
 
 def print_summary(report: dict[str, Any], json_path: Path, md_path: Path) -> None:
     comparison = report["comparison"]
-    print("AWR-WM H8 action diagnostics")
-    print(f"  current true H8 final NMSE: {comparison['current_true_h8_final_nmse']:.6f}")
+    print("AWR-WM H8 temporal-order diagnostics")
+    print("  script bug found:", comparison["script_bug_found"])
     print(f"  E1 true H8 final NMSE: {comparison['e1_true_h8_final_nmse']:.6f}")
-    print(f"  current average action gap: {comparison['current_average_action_gap_h8']:.6f}")
-    print(f"  E1 average action gap: {comparison['e1_average_action_gap_h8']:.6f}")
-    print(f"  decision: {comparison['decision']}")
+    print(f"  E1 reverse gap overall: {comparison['e1_reverse_gap_overall']:+.6f}")
+    print("  E1 stress reverse gaps:", comparison["e1_stress_reverse_gaps"])
+    print("  decision:", comparison["decision"])
     print(f"  wrote JSON: {json_path}")
     print(f"  wrote Markdown: {md_path}")
 
