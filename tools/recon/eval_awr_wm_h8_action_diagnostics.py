@@ -41,7 +41,7 @@ STRESS_SUBSETS = [
     "top_20_action_total_variation",
     "top_20_action_jerk",
     "steering_sign_change",
-    "high_abs_first_last_action_delta",
+    "high_first_last_action_delta",
 ]
 
 SUBSETS = [
@@ -92,6 +92,8 @@ def main() -> None:
         "counterfactual_modes": counterfactual_modes,
         "noise_scales_action_std": args.noise_scales,
         "clear_reverse_gap_threshold": args.clear_reverse_gap_threshold,
+        "clear_path_gap_threshold": args.clear_path_gap_threshold,
+        "clear_delta_gap_threshold": args.clear_delta_gap_threshold,
         "stress_thresholds": stress_thresholds,
         "action_transform_audit": transform_audit,
         "checkpoints": checkpoint_reports,
@@ -118,8 +120,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--steering-sign-eps", type=float, default=1e-6)
     parser.add_argument("--clear-reverse-gap-threshold", type=float, default=0.005)
     parser.add_argument("--audit-examples", type=int, default=2)
-    parser.add_argument("--json-path", type=Path, default=Path("reports/recon_dinov2/awr_wm_h8_action_temporal_order_diagnostics.json"))
-    parser.add_argument("--md-path", type=Path, default=Path("reports/recon_dinov2/awr_wm_h8_action_temporal_order_diagnostics.md"))
+    parser.add_argument("--clear-path-gap-threshold", type=float, default=0.005)
+    parser.add_argument("--clear-delta-gap-threshold", type=float, default=0.005)
+    parser.add_argument("--json-path", type=Path, default=Path("reports/recon_dinov2/awr_wm_h8_path_temporal_order_audit.json"))
+    parser.add_argument("--md-path", type=Path, default=Path("reports/recon_dinov2/awr_wm_h8_path_temporal_order_audit.md"))
     return parser.parse_args()
 
 
@@ -186,7 +190,7 @@ def compute_stress_thresholds(
     return {
         "top_20_action_total_variation_threshold": float(np.quantile(merged["action_total_variation"], 0.80)),
         "top_20_action_jerk_threshold": float(np.quantile(merged["action_jerk"], 0.80)),
-        "high_abs_first_last_action_delta_threshold": float(np.quantile(merged["abs_first_last_action_delta"], 0.80)),
+        "high_first_last_action_delta_threshold": float(np.quantile(merged["abs_first_last_action_delta"], 0.80)),
         "high_delta_final_norm_median": float(np.median(merged["final_latent_delta_norm"])),
         "turning_abs_dyaw_p75": action_thresholds["abs_dyaw_p75"],
         "strongest_abs_dyaw_p90": action_thresholds["abs_dyaw_p90"],
@@ -308,7 +312,7 @@ def evaluate_checkpoint(
             raw_mode = transform_raw_actions(raw_actions, mode, record["normalizer"], rng)
             actions = record["normalizer"].transform(select_action_dims(raw_mode, record["spec"].action_preset))
             pred = record["model"].rollout(z_t, actions)
-            metrics = window_metrics(pred, target)
+            metrics = window_metrics(pred, target, z_t)
             for subset, mask in subset_masks.items():
                 if bool(mask.any()):
                     accum[mode][subset].append(mask_metrics(metrics, mask))
@@ -386,24 +390,34 @@ def make_subset_masks(
         "top_20_action_total_variation": total_variation >= thresholds["top_20_action_total_variation_threshold"],
         "top_20_action_jerk": action_jerk >= thresholds["top_20_action_jerk_threshold"],
         "steering_sign_change": steering_sign_change,
-        "high_abs_first_last_action_delta": first_last_delta >= thresholds["high_abs_first_last_action_delta_threshold"],
+        "high_first_last_action_delta": first_last_delta >= thresholds["high_first_last_action_delta_threshold"],
         "turning": max_abs_dyaw >= thresholds["turning_abs_dyaw_p75"],
         "strongest": max_abs_dyaw >= thresholds["strongest_abs_dyaw_p90"],
         "high_delta": final_delta >= thresholds["high_delta_final_norm_median"],
     }
 
 
-def window_metrics(pred: torch.Tensor, target: torch.Tensor) -> dict[str, torch.Tensor]:
+def window_metrics(pred: torch.Tensor, target: torch.Tensor, z_t: torch.Tensor) -> dict[str, torch.Tensor]:
     mse = (pred - target).square().mean(dim=(2, 3, 4))
     denom = target.square().mean(dim=(2, 3, 4)).clamp_min(1e-8)
     nmse = mse / denom
     cosine = 1.0 - F.cosine_similarity(pred.flatten(2), target.flatten(2), dim=2)
     pred_norm = torch.linalg.vector_norm(pred.flatten(2), dim=2)
     target_norm = torch.linalg.vector_norm(target.flatten(2), dim=2).clamp_min(1e-8)
+    pred_prev = torch.cat([z_t[:, None], pred[:, :-1]], dim=1)
+    target_prev = torch.cat([z_t[:, None], target[:, :-1]], dim=1)
+    pred_delta = pred - pred_prev
+    target_delta = target - target_prev
+    delta_mse = (pred_delta - target_delta).square().mean(dim=(2, 3, 4))
+    delta_denom = target_delta.square().mean(dim=(2, 3, 4)).clamp_min(1e-8)
+    delta_nmse = delta_mse / delta_denom
+    delta_cosine = 1.0 - F.cosine_similarity(pred_delta.flatten(2), target_delta.flatten(2), dim=2)
     return {
         "stepwise_nmse": nmse,
         "stepwise_cosine_distance": cosine,
         "stepwise_norm_ratio": pred_norm / target_norm,
+        "delta_stepwise_nmse": delta_nmse,
+        "delta_stepwise_cosine_distance": delta_cosine,
     }
 
 
@@ -420,6 +434,13 @@ def merge_rows(rows: list[dict[str, np.ndarray]]) -> dict[str, Any]:
         "stepwise_nmse": step_stats(merged["stepwise_nmse"]),
         "stepwise_cosine_distance": step_stats(merged["stepwise_cosine_distance"]),
         "stepwise_norm_ratio": step_stats(merged["stepwise_norm_ratio"]),
+        "delta_stepwise_nmse": step_stats(merged["delta_stepwise_nmse"]),
+        "delta_stepwise_cosine_distance": step_stats(merged["delta_stepwise_cosine_distance"]),
+        "path_nmse": stats(merged["stepwise_nmse"].mean(axis=1)),
+        "path_cosine_distance": stats(merged["stepwise_cosine_distance"].mean(axis=1)),
+        "path_norm_ratio": stats(merged["stepwise_norm_ratio"].mean(axis=1)),
+        "path_delta_nmse": stats(merged["delta_stepwise_nmse"].mean(axis=1)),
+        "path_delta_cosine_distance": stats(merged["delta_stepwise_cosine_distance"].mean(axis=1)),
         "h8_final_nmse": stats(merged["stepwise_nmse"][:, -1]),
         "h8_final_cosine_distance": stats(merged["stepwise_cosine_distance"][:, -1]),
         "h8_final_norm_ratio": stats(merged["stepwise_norm_ratio"][:, -1]),
@@ -455,15 +476,54 @@ def action_gaps(modes: dict[str, Any], counterfactual_modes: list[str]) -> dict[
             if modes[mode][subset]["count"] == 0 or true[subset]["count"] == 0:
                 gaps[mode][subset] = None
                 continue
-            gaps[mode][subset] = modes[mode][subset]["h8_final_nmse"]["mean"] - true[subset]["h8_final_nmse"]["mean"]
+            gaps[mode][subset] = {
+                "stepwise_nmse": subtract_lists(
+                    modes[mode][subset]["stepwise_nmse"]["mean"],
+                    true[subset]["stepwise_nmse"]["mean"],
+                ),
+                "stepwise_cosine_distance": subtract_lists(
+                    modes[mode][subset]["stepwise_cosine_distance"]["mean"],
+                    true[subset]["stepwise_cosine_distance"]["mean"],
+                ),
+                "stepwise_norm_ratio": subtract_lists(
+                    modes[mode][subset]["stepwise_norm_ratio"]["mean"],
+                    true[subset]["stepwise_norm_ratio"]["mean"],
+                ),
+                "delta_stepwise_nmse": subtract_lists(
+                    modes[mode][subset]["delta_stepwise_nmse"]["mean"],
+                    true[subset]["delta_stepwise_nmse"]["mean"],
+                ),
+                "delta_stepwise_cosine_distance": subtract_lists(
+                    modes[mode][subset]["delta_stepwise_cosine_distance"]["mean"],
+                    true[subset]["delta_stepwise_cosine_distance"]["mean"],
+                ),
+                "path_nmse": modes[mode][subset]["path_nmse"]["mean"] - true[subset]["path_nmse"]["mean"],
+                "path_cosine_distance": modes[mode][subset]["path_cosine_distance"]["mean"] - true[subset]["path_cosine_distance"]["mean"],
+                "path_norm_ratio": modes[mode][subset]["path_norm_ratio"]["mean"] - true[subset]["path_norm_ratio"]["mean"],
+                "path_delta_nmse": modes[mode][subset]["path_delta_nmse"]["mean"] - true[subset]["path_delta_nmse"]["mean"],
+                "path_delta_cosine_distance": (
+                    modes[mode][subset]["path_delta_cosine_distance"]["mean"]
+                    - true[subset]["path_delta_cosine_distance"]["mean"]
+                ),
+                "h8_final_nmse": modes[mode][subset]["h8_final_nmse"]["mean"] - true[subset]["h8_final_nmse"]["mean"],
+                "h8_final_cosine_distance": (
+                    modes[mode][subset]["h8_final_cosine_distance"]["mean"]
+                    - true[subset]["h8_final_cosine_distance"]["mean"]
+                ),
+                "h8_final_norm_ratio": modes[mode][subset]["h8_final_norm_ratio"]["mean"] - true[subset]["h8_final_norm_ratio"]["mean"],
+            }
     return gaps
+
+
+def subtract_lists(values: list[float], reference: list[float]) -> list[float]:
+    return [float(value - ref) for value, ref in zip(values, reference, strict=True)]
 
 
 def reverse_shuffle_ratios(gaps: dict[str, Any]) -> dict[str, float | None]:
     ratios = {}
     for subset in SUBSETS:
-        reverse_gap = gaps["reversed_action_sequence"][subset]
-        shuffle_gap = gaps["shuffled_actions_within_batch"][subset]
+        reverse_gap = None if gaps["reversed_action_sequence"][subset] is None else gaps["reversed_action_sequence"][subset]["h8_final_nmse"]
+        shuffle_gap = None if gaps["shuffled_actions_within_batch"][subset] is None else gaps["shuffled_actions_within_batch"][subset]["h8_final_nmse"]
         if reverse_gap is None or shuffle_gap is None or abs(shuffle_gap) <= 1e-8:
             ratios[subset] = None
         else:
@@ -481,7 +541,9 @@ def noisy_action_dose_response(modes: dict[str, Any], gaps: dict[str, Any]) -> l
             {
                 "scale": scale,
                 "h8_final_nmse": modes[mode]["all"]["h8_final_nmse"]["mean"],
-                "action_gap": gaps[mode]["all"],
+                "action_gap": gaps[mode]["all"]["h8_final_nmse"],
+                "path_nmse": modes[mode]["all"]["path_nmse"]["mean"],
+                "path_action_gap": gaps[mode]["all"]["path_nmse"],
             }
         )
     return sorted(rows, key=lambda row: row["scale"])
@@ -490,33 +552,46 @@ def noisy_action_dose_response(modes: dict[str, Any], gaps: dict[str, Any]) -> l
 def compare_checkpoints(report: dict[str, Any]) -> dict[str, Any]:
     current = report["checkpoints"]["current_best"]
     e1 = report["checkpoints"]["E1_mixed_h4_h8"]
+    reverse_all = e1["action_gaps_h8"]["reversed_action_sequence"]["all"]
+    shuffle_all = e1["action_gaps_h8"]["shuffled_actions_within_batch"]["all"]
     stress_reverse_gaps = {
-        subset: e1["action_gaps_h8"]["reversed_action_sequence"][subset]
+        subset: summarize_reverse_gap(e1["action_gaps_h8"]["reversed_action_sequence"][subset])
         for subset in STRESS_SUBSETS
     }
-    clear = {
-        subset: gap is not None and gap >= report["clear_reverse_gap_threshold"]
-        for subset, gap in stress_reverse_gaps.items()
+    stress_clear = {
+        subset: reverse_gap_is_clear(payload, report)
+        for subset, payload in stress_reverse_gaps.items()
     }
-    reverse_overall = e1["action_gaps_h8"]["reversed_action_sequence"]["all"]
-    reverse_overall_clear = reverse_overall >= report["clear_reverse_gap_threshold"]
+    reverse_overall_clear = reverse_all["h8_final_nmse"] >= report["clear_reverse_gap_threshold"]
+    path_clear = (
+        reverse_all["path_nmse"] >= report["clear_path_gap_threshold"]
+        or max(reverse_all["stepwise_nmse"]) >= report["clear_path_gap_threshold"]
+        or max(reverse_all["stepwise_cosine_distance"]) >= report["clear_path_gap_threshold"]
+    )
+    delta_clear = (
+        reverse_all["path_delta_nmse"] >= report["clear_delta_gap_threshold"]
+        or max(reverse_all["delta_stepwise_nmse"]) >= report["clear_delta_gap_threshold"]
+        or max(reverse_all["delta_stepwise_cosine_distance"]) >= report["clear_delta_gap_threshold"]
+    )
     script_bug_found = bool(report["action_transform_audit"]["script_bug_found"])
     if script_bug_found:
-        decision = "SCRIPT_BUG_FOUND"
+        decision = "SCRIPT_OR_METRIC_ISSUE"
         explanation = "The action transform audit failed; temporal-order conclusions should not be trusted."
-    elif any(clear.values()) and reverse_overall_clear:
-        decision = "PASS_TEMPORAL_ORDER"
-        explanation = "Reversed actions clearly worsen prediction overall and on high-temporal-variation subsets."
-    elif any(clear.values()):
-        decision = "DATA_SMOOTHNESS_LIMITED"
-        explanation = "Reversed actions are neutral overall but become harmful on high-temporal-variation subsets."
-    else:
-        decision = "FAIL_TEMPORAL_ORDER"
+    elif not reverse_overall_clear and (path_clear or delta_clear):
+        decision = "ENDPOINT_ONLY_WEAK"
+        explanation = "Reversed actions are neutral at the H8 endpoint but harmful on path-level, early/mid-step, or delta-dynamics metrics."
+    elif not reverse_overall_clear and any(stress_clear.values()):
+        decision = "MIXED_ORDER_SENSITIVITY"
+        explanation = "Reversed actions are neutral overall but some stress subsets or steps show temporal-order sensitivity."
+    elif not reverse_overall_clear and not path_clear and not delta_clear and not any(stress_clear.values()):
+        decision = "TRUE_ORDER_WEAKNESS"
         explanation = (
-            "Reversed actions remain effectively neutral even on high-temporal-variation subsets. "
-            "The audit rules out a horizon/action-dimension reversal bug; because shuffled, repeated, noisy, "
-            "and sign-flipped actions are harmful, the model uses action content but is weakly sensitive to temporal order reversal."
+            "Reversed actions remain effectively neutral across H1-H8 path metrics and delta-dynamics metrics, "
+            "including high-temporal-variation subsets. The model uses action content, but temporal order reversal is weakly modeled."
         )
+    else:
+        decision = "MIXED_ORDER_SENSITIVITY"
+        explanation = "Some temporal-order metrics are sensitive to reversal, but the sensitivity is not consistent across path, endpoint, and stress subsets."
     return {
         "decision": decision,
         "current_true_h8_final_nmse": current["modes"]["true_actions"]["all"]["h8_final_nmse"]["mean"],
@@ -525,15 +600,56 @@ def compare_checkpoints(report: dict[str, Any]) -> dict[str, Any]:
             e1["modes"]["true_actions"]["all"]["h8_final_nmse"]["mean"],
             current["modes"]["true_actions"]["all"]["h8_final_nmse"]["mean"],
         ),
-        "e1_reverse_gap_overall": reverse_overall,
-        "e1_shuffle_gap_overall": e1["action_gaps_h8"]["shuffled_actions_within_batch"]["all"],
+        "e1_reverse_gap_overall": reverse_all["h8_final_nmse"],
+        "e1_reverse_path_gap_overall": reverse_all["path_nmse"],
+        "e1_reverse_path_cosine_gap_overall": reverse_all["path_cosine_distance"],
+        "e1_reverse_delta_path_gap_overall": reverse_all["path_delta_nmse"],
+        "e1_reverse_delta_path_cosine_gap_overall": reverse_all["path_delta_cosine_distance"],
+        "e1_reverse_max_stepwise_gap_overall": max(reverse_all["stepwise_nmse"]),
+        "e1_reverse_max_delta_stepwise_gap_overall": max(reverse_all["delta_stepwise_nmse"]),
+        "e1_shuffle_gap_overall": shuffle_all["h8_final_nmse"],
+        "e1_shuffle_path_gap_overall": shuffle_all["path_nmse"],
+        "e1_shuffle_delta_path_gap_overall": shuffle_all["path_delta_nmse"],
         "e1_reverse_gap_over_shuffle_gap_overall": e1["reverse_gap_over_shuffle_gap"]["all"],
         "e1_stress_reverse_gaps": stress_reverse_gaps,
-        "e1_stress_reverse_clear": clear,
+        "e1_stress_reverse_clear": stress_clear,
         "reverse_gap_threshold": report["clear_reverse_gap_threshold"],
+        "path_gap_threshold": report["clear_path_gap_threshold"],
+        "delta_gap_threshold": report["clear_delta_gap_threshold"],
+        "reverse_h8_endpoint_clear": reverse_overall_clear,
+        "reverse_path_clear": path_clear,
+        "reverse_delta_clear": delta_clear,
         "script_bug_found": script_bug_found,
         "explanation": explanation,
     }
+
+
+def summarize_reverse_gap(gap: dict[str, Any] | None) -> dict[str, Any] | None:
+    if gap is None:
+        return None
+    return {
+        "h8_final_nmse": gap["h8_final_nmse"],
+        "path_nmse": gap["path_nmse"],
+        "path_cosine_distance": gap["path_cosine_distance"],
+        "max_stepwise_nmse": max(gap["stepwise_nmse"]),
+        "max_stepwise_cosine_distance": max(gap["stepwise_cosine_distance"]),
+        "path_delta_nmse": gap["path_delta_nmse"],
+        "path_delta_cosine_distance": gap["path_delta_cosine_distance"],
+        "max_delta_stepwise_nmse": max(gap["delta_stepwise_nmse"]),
+        "max_delta_stepwise_cosine_distance": max(gap["delta_stepwise_cosine_distance"]),
+    }
+
+
+def reverse_gap_is_clear(payload: dict[str, Any] | None, report: dict[str, Any]) -> bool:
+    if payload is None:
+        return False
+    return bool(
+        payload["h8_final_nmse"] >= report["clear_reverse_gap_threshold"]
+        or payload["path_nmse"] >= report["clear_path_gap_threshold"]
+        or payload["max_stepwise_nmse"] >= report["clear_path_gap_threshold"]
+        or payload["path_delta_nmse"] >= report["clear_delta_gap_threshold"]
+        or payload["max_delta_stepwise_nmse"] >= report["clear_delta_gap_threshold"]
+    )
 
 
 def relative_change(value: float, reference: float) -> float:
@@ -550,6 +666,8 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"Split: `{report['split']}`",
         f"Device: `{report['device']}`",
         f"Clear reverse-gap threshold: `{report['clear_reverse_gap_threshold']:.6f}` NMSE",
+        f"Clear path-gap threshold: `{report['clear_path_gap_threshold']:.6f}` NMSE",
+        f"Clear delta-gap threshold: `{report['clear_delta_gap_threshold']:.6f}` NMSE",
         "",
         "## Action Transform Audit",
         "",
@@ -567,9 +685,59 @@ def render_markdown(report: dict[str, Any]) -> str:
         "",
         overall_gap_table(report),
         "",
+        "## Path-Level Metrics",
+        "",
+        path_level_table(report),
+        "",
+        "## Stepwise Metrics Under Action Modes",
+        "",
+        "### Stepwise NMSE",
+        "",
+        mode_stepwise_table(report, "stepwise_nmse"),
+        "",
+        "### Stepwise Cosine Distance",
+        "",
+        mode_stepwise_table(report, "stepwise_cosine_distance"),
+        "",
+        "### Stepwise Norm Ratio",
+        "",
+        mode_stepwise_table(report, "stepwise_norm_ratio"),
+        "",
+        "## Stepwise Counterfactual Gaps",
+        "",
+        "### NMSE Gaps",
+        "",
+        counterfactual_stepwise_gap_table(report, "stepwise_nmse"),
+        "",
+        "### Cosine Distance Gaps",
+        "",
+        counterfactual_stepwise_gap_table(report, "stepwise_cosine_distance"),
+        "",
+        "### Norm Ratio Gaps",
+        "",
+        counterfactual_stepwise_gap_table(report, "stepwise_norm_ratio"),
+        "",
         "## Stress-Subset Reverse And Shuffle Gaps",
         "",
         reverse_stress_table(report),
+        "",
+        "## Delta-Dynamics Metrics",
+        "",
+        "### True-Action Delta NMSE",
+        "",
+        delta_true_stepwise_table(report, "delta_stepwise_nmse"),
+        "",
+        "### True-Action Delta Cosine Distance",
+        "",
+        delta_true_stepwise_table(report, "delta_stepwise_cosine_distance"),
+        "",
+        "### Reversed/Shuffled Delta NMSE Gaps",
+        "",
+        delta_gap_stepwise_table(report, "delta_stepwise_nmse"),
+        "",
+        "### Reversed/Shuffled Delta Cosine Gaps",
+        "",
+        delta_gap_stepwise_table(report, "delta_stepwise_cosine_distance"),
         "",
         "## Noisy Action Dose Response",
         "",
@@ -636,7 +804,7 @@ def subset_count_table(report: dict[str, Any]) -> str:
         "top_20_action_total_variation": f">= {thresholds['top_20_action_total_variation_threshold']:.6f}",
         "top_20_action_jerk": f">= {thresholds['top_20_action_jerk_threshold']:.6f}",
         "steering_sign_change": "dyaw sign changes within H8",
-        "high_abs_first_last_action_delta": f">= {thresholds['high_abs_first_last_action_delta_threshold']:.6f}",
+        "high_first_last_action_delta": f">= {thresholds['high_first_last_action_delta_threshold']:.6f}",
         "turning": f"max abs dyaw >= {thresholds['turning_abs_dyaw_p75']:.6f}",
         "strongest": f"max abs dyaw >= {thresholds['strongest_abs_dyaw_p90']:.6f}",
         "high_delta": f"final latent delta >= {thresholds['high_delta_final_norm_median']:.6f}",
@@ -664,32 +832,100 @@ def overall_gap_table(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def reverse_stress_table(report: dict[str, Any]) -> str:
+def path_level_table(report: dict[str, Any]) -> str:
     lines = [
-        "| model | subset | true NMSE | reverse gap | shuffle gap | reverse/shuffle | reverse clear? |",
+        "| model | action mode | path NMSE | path NMSE gap | path cosine | path cosine gap | path norm ratio |",
         "|---|---|---:|---:|---:|---:|---:|",
     ]
-    threshold = report["clear_reverse_gap_threshold"]
     for model_name in ["current_best", "E1_mixed_h4_h8"]:
         model = report["checkpoints"][model_name]
-        for subset in SUBSETS:
-            true_nmse = model["modes"]["true_actions"][subset]["h8_final_nmse"]["mean"]
-            reverse_gap = model["action_gaps_h8"]["reversed_action_sequence"][subset]
-            shuffle_gap = model["action_gaps_h8"]["shuffled_actions_within_batch"][subset]
-            ratio = model["reverse_gap_over_shuffle_gap"][subset]
-            clear = reverse_gap is not None and reverse_gap >= threshold
+        true_path_nmse = model["modes"]["true_actions"]["all"]["path_nmse"]["mean"]
+        true_path_cos = model["modes"]["true_actions"]["all"]["path_cosine_distance"]["mean"]
+        for mode in report["action_modes"]:
+            row = model["modes"][mode]["all"]
+            nmse_gap = row["path_nmse"]["mean"] - true_path_nmse
+            cos_gap = row["path_cosine_distance"]["mean"] - true_path_cos
             lines.append(
-                f"| {model_name} | {subset} | {true_nmse:.6f} | {fmt_signed(reverse_gap)} | "
-                f"{fmt_signed(shuffle_gap)} | {fmt_optional(ratio)} | {clear} |"
+                f"| {model_name} | {mode} | {row['path_nmse']['mean']:.6f} | {nmse_gap:+.6f} | "
+                f"{row['path_cosine_distance']['mean']:.6f} | {cos_gap:+.6f} | {row['path_norm_ratio']['mean']:.6f} |"
             )
     return "\n".join(lines)
 
 
+def mode_stepwise_table(report: dict[str, Any], metric_key: str) -> str:
+    lines = ["| model | action mode | H1 | H2 | H3 | H4 | H5 | H6 | H7 | H8 |", "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
+    for model_name in ["current_best", "E1_mixed_h4_h8"]:
+        model = report["checkpoints"][model_name]
+        for mode in report["action_modes"]:
+            values = model["modes"][mode]["all"][metric_key]["mean"]
+            lines.append(f"| {model_name} | {mode} | " + " | ".join(f"{value:.6f}" for value in values) + " |")
+    return "\n".join(lines)
+
+
+def counterfactual_stepwise_gap_table(report: dict[str, Any], metric_key: str) -> str:
+    modes = ["reversed_action_sequence", "shuffled_actions_within_batch", "repeat_first_action", "zero_actions"]
+    lines = ["| model | action mode | H1 | H2 | H3 | H4 | H5 | H6 | H7 | H8 |", "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
+    for model_name in ["current_best", "E1_mixed_h4_h8"]:
+        gaps = report["checkpoints"][model_name]["action_gaps_h8"]
+        for mode in modes:
+            values = gaps[mode]["all"][metric_key]
+            lines.append(f"| {model_name} | {mode} | " + " | ".join(f"{value:+.6f}" for value in values) + " |")
+    return "\n".join(lines)
+
+
+def reverse_stress_table(report: dict[str, Any]) -> str:
+    lines = [
+        "| model | subset | true H8 NMSE | reverse H8 gap | reverse path gap | reverse max step gap | reverse delta path gap | shuffle path gap | reverse/shuffle H8 | reverse clear? |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for model_name in ["current_best", "E1_mixed_h4_h8"]:
+        model = report["checkpoints"][model_name]
+        for subset in SUBSETS:
+            true_nmse = model["modes"]["true_actions"][subset]["h8_final_nmse"]["mean"]
+            reverse_payload = model["action_gaps_h8"]["reversed_action_sequence"][subset]
+            shuffle_payload = model["action_gaps_h8"]["shuffled_actions_within_batch"][subset]
+            reverse_gap = None if reverse_payload is None else reverse_payload["h8_final_nmse"]
+            reverse_path_gap = None if reverse_payload is None else reverse_payload["path_nmse"]
+            reverse_max_step_gap = None if reverse_payload is None else max(reverse_payload["stepwise_nmse"])
+            reverse_delta_path_gap = None if reverse_payload is None else reverse_payload["path_delta_nmse"]
+            shuffle_path_gap = None if shuffle_payload is None else shuffle_payload["path_nmse"]
+            ratio = model["reverse_gap_over_shuffle_gap"][subset]
+            clear = reverse_gap_is_clear(summarize_reverse_gap(reverse_payload), report)
+            lines.append(
+                f"| {model_name} | {subset} | {true_nmse:.6f} | {fmt_signed(reverse_gap)} | "
+                f"{fmt_signed(reverse_path_gap)} | {fmt_signed(reverse_max_step_gap)} | "
+                f"{fmt_signed(reverse_delta_path_gap)} | {fmt_signed(shuffle_path_gap)} | "
+                f"{fmt_optional(ratio)} | {clear} |"
+            )
+    return "\n".join(lines)
+
+
+def delta_true_stepwise_table(report: dict[str, Any], metric_key: str) -> str:
+    lines = ["| model | H1 | H2 | H3 | H4 | H5 | H6 | H7 | H8 |", "|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
+    for model_name in ["current_best", "E1_mixed_h4_h8"]:
+        values = report["checkpoints"][model_name]["modes"]["true_actions"]["all"][metric_key]["mean"]
+        lines.append("| " + model_name + " | " + " | ".join(f"{value:.6f}" for value in values) + " |")
+    return "\n".join(lines)
+
+
+def delta_gap_stepwise_table(report: dict[str, Any], metric_key: str) -> str:
+    lines = ["| model | action mode | H1 | H2 | H3 | H4 | H5 | H6 | H7 | H8 |", "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
+    for model_name in ["current_best", "E1_mixed_h4_h8"]:
+        gaps = report["checkpoints"][model_name]["action_gaps_h8"]
+        for mode in ["reversed_action_sequence", "shuffled_actions_within_batch"]:
+            values = gaps[mode]["all"][metric_key]
+            lines.append(f"| {model_name} | {mode} | " + " | ".join(f"{value:+.6f}" for value in values) + " |")
+    return "\n".join(lines)
+
+
 def noisy_dose_table(report: dict[str, Any]) -> str:
-    lines = ["| model | noise scale | H8 final NMSE | action gap |", "|---|---:|---:|---:|"]
+    lines = ["| model | noise scale | H8 final NMSE | H8 action gap | path NMSE | path action gap |", "|---|---:|---:|---:|---:|---:|"]
     for model_name in ["current_best", "E1_mixed_h4_h8"]:
         for row in report["checkpoints"][model_name]["noisy_action_dose_response"]:
-            lines.append(f"| {model_name} | {row['scale']:.2f}x | {row['h8_final_nmse']:.6f} | {row['action_gap']:+.6f} |")
+            lines.append(
+                f"| {model_name} | {row['scale']:.2f}x | {row['h8_final_nmse']:.6f} | "
+                f"{row['action_gap']:+.6f} | {row['path_nmse']:.6f} | {row['path_action_gap']:+.6f} |"
+            )
     return "\n".join(lines)
 
 
