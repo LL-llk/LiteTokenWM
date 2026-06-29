@@ -621,3 +621,61 @@ the H=4 rollout-loss checkpoint, but it should be treated as a diagnostic
 ranking prototype, not a planner. If that prototype is weak, prioritize
 target-offset/frameskip, better DINO-space goal distance, or action/latent
 alignment audits before increasing model capacity.
+
+## Inference Speed And Hard-Negative Ranking
+
+The current best checkpoint is:
+
+```text
+checkpoints/recon_latent_warp_rollout_loss/action_affine_warp_residual_full_lambda_0_5/best.pt
+```
+
+Forward-only inference benchmark:
+
+| device | single-step | H=4 rollout | H=8 rollout | K=128 H=4 | candidates/sec at K=128 |
+|---|---:|---:|---:|---:|---:|
+| CPU | 0.301 ms | 1.322 ms | 2.517 ms | 155.282 ms | 820.2 |
+| MPS | 0.943 ms | 2.905 ms | 5.658 ms | 17.876 ms | 7094.8 |
+
+MPS is the right inference device for batched candidate ranking. The MPS
+`grid_sample` backward limitation only affects training; forward inference is
+stable and fast. Because K=128, H=4 is far below 500 ms on MPS,
+`ActionShiftBlendResidual` was not implemented in this stage. It remains a
+future speed surrogate only if affine-warp inference becomes too slow in a
+larger loop.
+
+Goal-ranking v2 used a harder 13-candidate set:
+
+- true sequence
+- zero and train-mean sequences
+- small, medium, and large action perturbations
+- reversed sequence
+- same-trajectory nearby and far wrong segments
+- other-trajectory random and action-matched sequences
+- turn-sign flipped sequence
+- dx-scaled sequence
+
+Validation selected `sequence_average_patchwise_cosine` as the best fixed
+distance. Results:
+
+| split | top1 | random top1 | top3 | random top3 | mean rank | pairwise | hard pairwise | turning pairwise |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| val | 0.098901 | 0.076923 | 0.758242 | 0.230769 | 2.903846 | 0.841346 | 0.762821 | 0.839583 |
+| test | 0.068493 | 0.076923 | 0.712329 | 0.230769 | 3.023973 | 0.831336 | 0.740011 | 0.832742 |
+
+The fixed distance works well pairwise and for top-3, but not for top-1 under
+hard negatives. The dx-scaled negative is especially difficult, with test
+pairwise accuracy `0.388699`; small Gaussian perturbations are also difficult
+at `0.582192`.
+
+Design conclusion:
+
+- Keep `ActionAffineWarpResidualFull + H=4 rollout loss` as the main transition
+  model.
+- Do not replace it with fixed 3x3 FiLM or a large Transformer/AdaLN at this
+  point.
+- Do not add ShiftBlend unless speed becomes a real bottleneck.
+- Do not proceed to CEM/MPC yet, because hard-negative top-1 ranking failed.
+- Next modeling work should target goal scoring: sequence-aware objective,
+  target-offset/frameskip, calibrated DINO-space distance, or action/latent
+  alignment checks.

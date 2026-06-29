@@ -674,3 +674,84 @@ Current go/no-go:
 - Strong ranking has not passed, so the next prototype should remain explicitly
   diagnostic and offline-first.
 - Do not implement CEM/MPC in this stage, and do not claim planning ability yet.
+
+## Inference Speed And Goal-Ranking V2
+
+This stage measured real forward-only inference speed for the current best model
+and strengthened goal-ranking with harder negatives. No CEM/MPC, reconstruction,
+DINOv2 training, or DINOv2 re-encoding was performed.
+
+Current checkpoint:
+
+```text
+checkpoints/recon_latent_warp_rollout_loss/action_affine_warp_residual_full_lambda_0_5/best.pt
+```
+
+Inference benchmark:
+
+| device | single-step | H=4 | H=8 | K=64 H=4 | K=128 H=4 | K=256 H=4 |
+|---|---:|---:|---:|---:|---:|---:|
+| CPU | 0.301 ms | 1.322 ms | 2.517 ms | 88.910 ms | 155.282 ms | 305.969 ms |
+| MPS | 0.943 ms | 2.905 ms | 5.658 ms | 10.118 ms | 17.876 ms | 33.993 ms |
+
+Speed decision:
+
+- MPS forward works for the affine-warp model.
+- MPS backward is still unsupported for `grid_sample`, but inference does not
+  require backward.
+- K=64, H=4 is well below the 500 ms diagnostic target.
+- K=128, H=4 is well below the 500 ms interactive-local target.
+- `ActionShiftBlendResidual` was skipped because affine-warp inference is fast
+  enough and MPS-forward stable.
+
+Goal-ranking v2 candidate set:
+
+- true sequence
+- zero sequence
+- train-mean sequence
+- small, medium, and large Gaussian perturbations in normalized action space
+- reversed true sequence
+- same-trajectory nearby wrong segment
+- same-trajectory far wrong segment
+- other-trajectory random sequence
+- action-matched other-trajectory sequence
+- turn-sign flipped sequence
+- dx-scaled sequence
+
+Validation selected `sequence_average_patchwise_cosine` as the best fixed
+distance metric. Test results for that selected metric:
+
+| split | candidates | random top1 | top1 | top2 | top3 | mean rank | MRR | pairwise | hard pairwise | turning pairwise |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| val | 13 | 0.076923 | 0.098901 | 0.442308 | 0.758242 | 2.903846 | 0.428746 | 0.841346 | 0.762821 | 0.839583 |
+| test | 13 | 0.076923 | 0.068493 | 0.397260 | 0.712329 | 3.023973 | 0.401235 | 0.831336 | 0.740011 | 0.832742 |
+
+Hard-negative behavior on test:
+
+| negative | pairwise accuracy |
+|---|---:|
+| small_gaussian_perturbation | 0.582192 |
+| action_matched_other_sequence | 0.753425 |
+| reversed_true_sequence | 0.806507 |
+| turn_sign_flipped_sequence | 0.986301 |
+| dx_scaled_sequence | 0.388699 |
+
+Ranking v2 decision:
+
+- Pairwise, top-3, mean-rank, and turning-heavy pairwise metrics are strong.
+- Top-1 is not clearly above random on test for the selected metric.
+- The minimum ranking-v2 gate fails.
+- Do not proceed to CEM/MPC yet.
+- The next work should improve goal scoring before planner implementation:
+  better DINO-space goal distance, target offset/frameskip, sequence-aware
+  scoring, or action/latent alignment audit.
+
+Current backbone decision:
+
+- Main transition backbone remains
+  `ActionAffineWarpResidualFull + H=4 rollout loss`.
+- FiLM remains the residual action-conditioning mechanism.
+- Fixed 3x3 FiLM remains stopped.
+- Transformer/AdaLN remains a later optional comparison, not the current path.
+- ShiftBlend remains only a future speed surrogate if affine-warp inference
+  becomes too slow in a larger candidate-loop context.
