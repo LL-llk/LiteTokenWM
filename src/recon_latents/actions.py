@@ -10,6 +10,17 @@ import numpy as np
 
 DEFAULT_ATOMIC_LABELS = ["adjust left", "adjust right", "go forward", "turn left", "turn right"]
 CONTINUOUS_ACTION_NAMES = ["dx_local", "dy_local", "dyaw"]
+ACTIONCOND_V1_FEATURE_NAMES = [
+    "dx_local",
+    "dy_local",
+    "dyaw",
+    "x_cum",
+    "y_cum",
+    "yaw_cum",
+    "step01",
+    "sin_step",
+    "cos_step",
+]
 ACTION_DIM_PRESETS = {
     "full": [0, 1, 2],
     "dx_only": [0],
@@ -42,6 +53,126 @@ def derive_continuous_actions(positions: np.ndarray, yaw: np.ndarray) -> np.ndar
     dy_local = -sin_yaw * delta_global[:, 0] + cos_yaw * delta_global[:, 1]
     delta_yaw = wrap_to_pi(yaw[1:] - yaw[:-1])
     return np.stack([dx_local, dy_local, delta_yaw], axis=1).astype(np.float32)
+
+
+def build_actioncond_v1_features(raw_actions: Any, horizon: int = 8) -> Any:
+    """Build A0-split action features from raw [dx_local, dy_local, dyaw].
+
+    The cumulative SE(2) pose is intentionally integrated from raw,
+    unnormalized actions. Callers should normalize the returned 9D features
+    after this function.
+    """
+    if _is_torch_tensor(raw_actions):
+        return _build_actioncond_v1_features_torch(raw_actions, horizon)
+    return _build_actioncond_v1_features_numpy(raw_actions, horizon)
+
+
+def _build_actioncond_v1_features_numpy(raw_actions: Any, horizon: int) -> np.ndarray:
+    actions = np.asarray(raw_actions, dtype=np.float32)
+    _validate_raw_action_shape(actions, horizon)
+    batch, steps, _ = actions.shape
+    poses = np.empty((batch, steps, 3), dtype=np.float32)
+    x = np.zeros(batch, dtype=np.float32)
+    y = np.zeros(batch, dtype=np.float32)
+    yaw = np.zeros(batch, dtype=np.float32)
+    for step in range(steps):
+        dx_local = actions[:, step, 0]
+        dy_local = actions[:, step, 1]
+        dyaw = actions[:, step, 2]
+        cos_yaw = np.cos(yaw)
+        sin_yaw = np.sin(yaw)
+        x = x + dx_local * cos_yaw - dy_local * sin_yaw
+        y = y + dx_local * sin_yaw + dy_local * cos_yaw
+        yaw = yaw + dyaw
+        poses[:, step, 0] = x
+        poses[:, step, 1] = y
+        poses[:, step, 2] = yaw
+    step_features = _numpy_step_features(batch, steps)
+    features = np.concatenate([actions, poses, step_features], axis=2).astype(np.float32, copy=False)
+    _validate_actioncond_v1_features(features)
+    return features
+
+
+def _build_actioncond_v1_features_torch(raw_actions: Any, horizon: int) -> Any:
+    import torch
+
+    actions = raw_actions.to(dtype=torch.float32)
+    _validate_raw_action_shape(actions, horizon)
+    batch, steps, _ = actions.shape
+    poses = torch.empty((batch, steps, 3), dtype=actions.dtype, device=actions.device)
+    x = torch.zeros(batch, dtype=actions.dtype, device=actions.device)
+    y = torch.zeros(batch, dtype=actions.dtype, device=actions.device)
+    yaw = torch.zeros(batch, dtype=actions.dtype, device=actions.device)
+    for step in range(steps):
+        dx_local = actions[:, step, 0]
+        dy_local = actions[:, step, 1]
+        dyaw = actions[:, step, 2]
+        cos_yaw = torch.cos(yaw)
+        sin_yaw = torch.sin(yaw)
+        x = x + dx_local * cos_yaw - dy_local * sin_yaw
+        y = y + dx_local * sin_yaw + dy_local * cos_yaw
+        yaw = yaw + dyaw
+        poses[:, step, 0] = x
+        poses[:, step, 1] = y
+        poses[:, step, 2] = yaw
+    step_features = _torch_step_features(batch, steps, actions.device, actions.dtype)
+    features = torch.cat([actions, poses, step_features], dim=2)
+    _validate_actioncond_v1_features(features)
+    return features
+
+
+def _numpy_step_features(batch: int, steps: int) -> np.ndarray:
+    if steps <= 1:
+        step01 = np.zeros(steps, dtype=np.float32)
+    else:
+        step01 = np.arange(steps, dtype=np.float32) / np.float32(steps - 1)
+    phase = np.float32(2.0 * np.pi) * step01
+    per_step = np.stack([step01, np.sin(phase), np.cos(phase)], axis=1).astype(np.float32)
+    return np.broadcast_to(per_step[None, :, :], (batch, steps, 3)).copy()
+
+
+def _torch_step_features(batch: int, steps: int, device: Any, dtype: Any) -> Any:
+    import torch
+
+    if steps <= 1:
+        step01 = torch.zeros(steps, device=device, dtype=dtype)
+    else:
+        step01 = torch.arange(steps, device=device, dtype=dtype) / float(steps - 1)
+    phase = (2.0 * np.pi) * step01
+    per_step = torch.stack([step01, torch.sin(phase), torch.cos(phase)], dim=1)
+    return per_step[None, :, :].expand(batch, steps, 3).contiguous()
+
+
+def _validate_raw_action_shape(actions: Any, horizon: int) -> None:
+    if actions.ndim != 3:
+        raise ValueError(f"raw_actions must have shape [B, H, 3], got ndim={actions.ndim}")
+    if actions.shape[1] != horizon:
+        raise ValueError(f"ActionCond-v1 A0-split expects H={horizon}, got H={actions.shape[1]}")
+    if actions.shape[2] != 3:
+        raise ValueError(f"raw_actions must have action dim 3 [dx_local, dy_local, dyaw], got {actions.shape[2]}")
+    if _is_torch_tensor(actions):
+        import torch
+
+        if not bool(torch.isfinite(actions).all()):
+            raise ValueError("raw_actions contain NaN or Inf")
+    elif not np.isfinite(actions).all():
+        raise ValueError("raw_actions contain NaN or Inf")
+
+
+def _validate_actioncond_v1_features(features: Any) -> None:
+    if features.ndim != 3 or features.shape[2] != len(ACTIONCOND_V1_FEATURE_NAMES):
+        raise ValueError(
+            f"ActionCond-v1 features must have shape [B, H, {len(ACTIONCOND_V1_FEATURE_NAMES)}], "
+            f"got {tuple(features.shape)}"
+        )
+    if _is_torch_tensor(features):
+        import torch
+
+        finite = bool(torch.isfinite(features).all())
+    else:
+        finite = bool(np.isfinite(features).all())
+    if not finite:
+        raise ValueError("ActionCond-v1 features contain NaN or Inf")
 
 
 def one_hot_atomic_labels(labels: list[str], vocab: list[str] | None = None) -> tuple[np.ndarray, list[str]]:

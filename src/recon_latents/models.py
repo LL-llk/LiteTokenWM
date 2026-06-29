@@ -349,5 +349,99 @@ class ActionAffineWarpResidual(nn.Module):
         return torch.stack(preds, dim=1)
 
 
+class ActionAffineWarpResidualActionCondV1A0Split(nn.Module):
+    """AWR-WM A0 split conditioning: 3D warp action, 9D FiLM action features."""
+
+    def __init__(
+        self,
+        channels: int = 384,
+        warp_action_dim: int = 3,
+        film_action_dim: int = 9,
+        hidden_dim: int = 96,
+        num_groups: int = 8,
+        warp_hidden_dim: int = 64,
+        rotation_bound: float = 0.35,
+        log_scale_bound: float = 0.10,
+        translation_bound: float = 0.35,
+    ) -> None:
+        super().__init__()
+        if warp_action_dim != 3:
+            raise ValueError(f"A0-split expects warp_action_dim=3, got {warp_action_dim}")
+        if film_action_dim < warp_action_dim:
+            raise ValueError("film_action_dim must include the leading warp action features")
+        self.channels = channels
+        self.warp_action_dim = warp_action_dim
+        self.film_action_dim = film_action_dim
+        self.hidden_dim = hidden_dim
+        self.warp = ActionAffineWarpOnly(
+            action_dim=warp_action_dim,
+            hidden_dim=warp_hidden_dim,
+            rotation_bound=rotation_bound,
+            log_scale_bound=log_scale_bound,
+            translation_bound=translation_bound,
+        )
+        self.in_proj = nn.Conv2d(channels, hidden_dim, kernel_size=1)
+        self.norm = nn.GroupNorm(num_groups=num_groups, num_channels=hidden_dim)
+        self.film_mlp = nn.Sequential(
+            nn.Linear(film_action_dim, hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, 2 * hidden_dim),
+        )
+        self.act = nn.SiLU()
+        self.out_proj = nn.Conv2d(hidden_dim, channels, kernel_size=1)
+        self.alpha = nn.Parameter(torch.tensor(0.1, dtype=torch.float32))
+        nn.init.zeros_(self.film_mlp[-1].weight)
+        nn.init.zeros_(self.film_mlp[-1].bias)
+        nn.init.zeros_(self.out_proj.weight)
+        nn.init.zeros_(self.out_proj.bias)
+
+    @property
+    def rotation_bound(self) -> float:
+        return self.warp.rotation_bound
+
+    @property
+    def log_scale_bound(self) -> float:
+        return self.warp.log_scale_bound
+
+    @property
+    def translation_bound(self) -> float:
+        return self.warp.translation_bound
+
+    def split_actions(self, action_features_t: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if action_features_t.ndim != 2:
+            raise ValueError(f"expected per-step action features [B, A], got {tuple(action_features_t.shape)}")
+        if action_features_t.shape[1] != self.film_action_dim:
+            raise ValueError(f"expected film_action_dim={self.film_action_dim}, got {action_features_t.shape[1]}")
+        return action_features_t[:, : self.warp_action_dim], action_features_t
+
+    def correction(self, z_warp: torch.Tensor, film_features_t: torch.Tensor) -> torch.Tensor:
+        h = self.norm(self.in_proj(z_warp))
+        gamma, beta = self.film_mlp(film_features_t).chunk(2, dim=1)
+        h = h * (1.0 + gamma[:, :, None, None]) + beta[:, :, None, None]
+        return self.out_proj(self.act(h))
+
+    def forward(self, z_t: torch.Tensor, action_features_t: torch.Tensor) -> torch.Tensor:
+        warp_action_t, film_features_t = self.split_actions(action_features_t)
+        z_warp, _, _ = self.warp.warp(z_t, warp_action_t)
+        return z_warp + self.alpha * self.correction(z_warp, film_features_t)
+
+    def forward_with_diagnostics(self, z_t: torch.Tensor, action_features_t: torch.Tensor) -> dict[str, torch.Tensor]:
+        warp_action_t, film_features_t = self.split_actions(action_features_t)
+        z_warp, params, theta = self.warp.warp(z_t, warp_action_t)
+        correction = self.correction(z_warp, film_features_t)
+        pred = z_warp + self.alpha * correction
+        return {"pred": pred, "z_warp": z_warp, "params": params, "theta": theta, "correction": correction}
+
+    def rollout(self, z_t: torch.Tensor, action_features: torch.Tensor) -> torch.Tensor:
+        if action_features.ndim != 3:
+            raise ValueError(f"expected action features [B, H, A], got {tuple(action_features.shape)}")
+        current = z_t
+        preds = []
+        for t in range(action_features.shape[1]):
+            current = self(current, action_features[:, t])
+            preds.append(current)
+        return torch.stack(preds, dim=1)
+
+
 def count_parameters(model: nn.Module) -> int:
     return sum(param.numel() for param in model.parameters() if param.requires_grad)
