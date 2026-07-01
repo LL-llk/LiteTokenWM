@@ -1,0 +1,2 @@
+$ PYTHONPATH=src .venv/bin/python -m py_compile src/recon_latents/models.py src/recon_latents/actions.py src/recon_latents/dataset.py src/recon_latents/io.py src/recon_latents/__init__.py tools/recon/latent_window_utils.py tools/recon/eval_dino_latent_backbone_health.py tools/recon/run_awr_wm_actioncond_v1_a0_split.py tools/recon/run_awr_wm_actioncond_v1_a3_small_residual.py tools/recon/run_awr_wm_actioncond_v1_a3_tokenlite.py tools/recon/benchmark_actioncond_v1_latency.py
+PASS

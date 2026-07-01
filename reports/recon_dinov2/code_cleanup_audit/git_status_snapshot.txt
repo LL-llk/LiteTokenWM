@@ -1,0 +1,33 @@
+## git status --short
+
+## git log --oneline -n 30
+b678c4c Validate native radial TokenLite seeds
+55af1d7 Finalize TokenLite backbone acceptance audit
+01a6cca Promote TokenLite base-norm blend normfix
+586bc72 Add A3 TokenLite backbone evaluation
+98b8509 Audit DINO latent backbone compatibility
+cf2cfe6 Archive failed experiment code paths
+143dcc0 Audit failed experiments and clean workspace
+3e514be Evaluate A3 CAGE constrained endpoint sweep
+dffafff Evaluate A3 EHMD high-accuracy sweep
+ee84984 Evaluate ActionCond-v1 A3 small residual transition
+b13d973 Run remote ActionCond-v1 A2 delta cosine sweep
+53fe7bc Consolidate ActionCond-v1 H8 baseline decision
+9c44bc6 Evaluate ActionCond-v1 A1b mixed path objective
+9a8fff4 Evaluate ActionCond-v1 A1 path supervision
+53a26a0 Optimize ActionCond-v1 A0 latency
+4875aba Add ActionCond-v1 A0-split evaluation
+05145ce Document AWR-WM action conditioning audit
+7fc33e6 Add H8 action geometry audit
+9a1c3de Audit AWR-WM H8 path temporal order sensitivity
+b3db715 Extend AWR-WM H8 temporal action diagnostics
+718ce06 Add AWR-WM H8 action diagnostics
+a3d6719 Run AWR-WM stable rollout diagnostics
+3b696ce Benchmark warp inference and strengthen goal ranking diagnostics
+50c7c66 Audit warp dynamics and add rollout/ranking diagnostics
+fabd643 Add Action-Warp-Residual latent dynamics diagnostic
+d64a3ed Audit ActionFiLM3x3Lite sanity
+b27db55 Add ActionFiLM3x3Lite spatial latent dynamics
+fcdc65a Add action ablations for latent dynamics
+c17abf0 Add DINO latent reading and lightweight backbone plan
+0dd4856 Add RECON DINOv2 latent audit and minimal transition baseline
