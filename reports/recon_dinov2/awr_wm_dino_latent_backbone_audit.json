@@ -1,0 +1,614 @@
+{
+  "dino_output_fields": [
+    {
+      "field": "patch_latents",
+      "shape": "[T,16,16,384]",
+      "dtype": "float16",
+      "semantic_meaning": "DINOv2 final normalized patch tokens x_norm_patchtokens reshaped to spatial NHWC grid; canonical world-model latent target",
+      "source_file_function": "tools/recon/encode_dinov2.py: extract_tokens -> tokens_to_grid -> np.savez",
+      "normalization": "Input image ImageNet normalization before DINO; DINO forward_features returns x_norm_patchtokens; stored as float16; no dataset-level latent standardization/compression",
+      "used_by": "ReconDinoLatentDataset/CachedLatentWindowDataset as z_t and z_future; all AWR-WM losses and metrics"
+    },
+    {
+      "field": "actions_continuous",
+      "shape": "[T-1,3]",
+      "dtype": "float32",
+      "semantic_meaning": "pose-derived transition action [dx_local, dy_local, dyaw] for latent[t] -> latent[t+1]",
+      "source_file_function": "src/recon_latents/actions.py: derive_continuous_actions",
+      "normalization": "raw in shard; train split ActionNormalizer applied in model scripts; A0/A3 build 9D features before normalization",
+      "used_by": "primary dynamics action for E1/A0/A2/A3 training and diagnostics"
+    },
+    {
+      "field": "actions_atomic_onehot",
+      "shape": "[T,5]",
+      "dtype": "float32",
+      "semantic_meaning": "one-hot atomic labels; auxiliary metadata, frame aligned",
+      "source_file_function": "src/recon_latents/actions.py: one_hot_atomic_labels",
+      "normalization": "none",
+      "used_by": "optional dataset action_mode only; not main AWR-WM dynamics"
+    },
+    {
+      "field": "action_labels",
+      "shape": "[T]",
+      "dtype": "string",
+      "semantic_meaning": "raw atomic labels",
+      "source_file_function": "tools/recon/encode_dinov2.py save_payload",
+      "normalization": "none",
+      "used_by": "audit/metadata"
+    },
+    {
+      "field": "positions",
+      "shape": "[T,2]",
+      "dtype": "float32",
+      "semantic_meaning": "raw/global pose positions used to derive continuous actions",
+      "source_file_function": "load_recon_trajectories -> save_payload",
+      "normalization": "none",
+      "used_by": "audit/action derivation provenance"
+    },
+    {
+      "field": "yaw",
+      "shape": "[T]",
+      "dtype": "float32",
+      "semantic_meaning": "yaw per frame used to derive local actions",
+      "source_file_function": "load_recon_trajectories -> save_payload",
+      "normalization": "none",
+      "used_by": "audit/action derivation provenance"
+    },
+    {
+      "field": "image_paths",
+      "shape": "[T]",
+      "dtype": "string",
+      "semantic_meaning": "source image path strings",
+      "source_file_function": "tools/recon/encode_dinov2.py save_payload",
+      "normalization": "none",
+      "used_by": "traceability only"
+    },
+    {
+      "field": "trajectory_id",
+      "shape": "scalar",
+      "dtype": "string",
+      "semantic_meaning": "trajectory identifier",
+      "source_file_function": "tools/recon/encode_dinov2.py save_payload",
+      "normalization": "none",
+      "used_by": "traceability only"
+    },
+    {
+      "field": "cls_latents",
+      "shape": "[T,384] if --include-cls was used; absent in current shard",
+      "dtype": "float16 if present",
+      "semantic_meaning": "optional x_norm_clstoken; current dataset did not store it",
+      "source_file_function": "tools/recon/encode_dinov2.py extract_tokens when include_cls",
+      "normalization": "DINO final normalized cls token, but absent here",
+      "used_by": "none in current pipeline"
+    }
+  ],
+  "actual_shard_fields_sample": {
+    "patch_latents": {
+      "shape": [
+        121,
+        16,
+        16,
+        384
+      ],
+      "dtype": "float16"
+    },
+    "actions_continuous": {
+      "shape": [
+        120,
+        3
+      ],
+      "dtype": "float32"
+    },
+    "actions_atomic_onehot": {
+      "shape": [
+        121,
+        5
+      ],
+      "dtype": "float32"
+    },
+    "action_labels": {
+      "shape": [
+        121
+      ],
+      "dtype": "<U12"
+    },
+    "positions": {
+      "shape": [
+        121,
+        2
+      ],
+      "dtype": "float32"
+    },
+    "yaw": {
+      "shape": [
+        121
+      ],
+      "dtype": "float32"
+    },
+    "image_paths": {
+      "shape": [
+        121
+      ],
+      "dtype": "<U55"
+    },
+    "trajectory_id": {
+      "shape": [],
+      "dtype": "<U32"
+    }
+  },
+  "dataset_summary": {
+    "format": "recon_dinov2_npz_v2",
+    "model_name": "dinov2_vits14",
+    "dinov2_repo": "facebookresearch/dinov2:main",
+    "num_trajectories": 80,
+    "num_frames": 5049,
+    "patch_grid_shape": [
+      16,
+      16
+    ],
+    "latent_dim": 384,
+    "split_counts": {
+      "train": 64,
+      "val": 8,
+      "test": 8
+    },
+    "skipped_trajectories": [
+      {
+        "trajectory_id": "jackal_2019-09-19-14-34-19_12_r03",
+        "reason": "missing traj_data.pkl",
+        "num_images": 6
+      }
+    ]
+  },
+  "canonical_latent_target": "patch_latents[t+1:t+H+1], true future DINOv2 x_norm_patchtokens reshaped to [H,384,16,16] when loaded",
+  "canonical_input_latent": "patch_latents[t] loaded as [384,16,16] float32",
+  "canonical_model_output": "absolute predicted future latent maps z_hat[t+1:t+H], not delta-only; AWR-WM computes affine warp plus residual correction autoregressively",
+  "model_compatibility": [
+    {
+      "model": "E1_mixed_h4_h8 / ActionAffineWarpResidual",
+      "latent_representation_assumption": "CHW spatial map [B,384,16,16]",
+      "action_conditioning": "3D normalized local action only",
+      "spatial_modeling_capacity": "global learned affine grid_sample plus 1x1 FiLM residual; no patch attention",
+      "temporal_horizon_capacity": "autoregressive one-step repeated to H8; mixed H1/H4/H8 objective",
+      "strengths": "stabilized H8 vs older H4 baseline",
+      "likely_failure_mode": "retained weak ordered-action endpoint sensitivity and limited patch-token interaction",
+      "compatibility_with_dino_output": "partial: preserves spatial grid but under-models token interactions"
+    },
+    {
+      "model": "A0_split",
+      "latent_representation_assumption": "CHW spatial map [B,384,16,16] from patch-token grid",
+      "action_conditioning": "3D raw local action for warp branch plus normalized 9D ActionCond-v1 for FiLM residual",
+      "spatial_modeling_capacity": "affine warp plus 1x1 channel correction; preserves patch grid but no local/attention token mixing",
+      "temporal_horizon_capacity": "autoregressive H8; explicit step/cumulative action features visible at each rollout step",
+      "strengths": "fixes main action-conditioning geometry weakness, lightweight",
+      "likely_failure_mode": "H-growth error remains because residual is shallow/channel-local",
+      "compatibility_with_dino_output": "good lightweight fit but structurally underpowered for full DINO patch tokens"
+    },
+    {
+      "model": "A2_delta_cos_lam005",
+      "latent_representation_assumption": "same as A0",
+      "action_conditioning": "same as A0",
+      "spatial_modeling_capacity": "same as A0",
+      "temporal_horizon_capacity": "same rollout plus delta-cosine auxiliary loss",
+      "strengths": "improves geometry/action correlation and reverse/delta gaps",
+      "likely_failure_mode": "auxiliary delta objective does not add capacity; can trade off H1/path accuracy",
+      "compatibility_with_dino_output": "diagnostic only; objective helps geometry but not primary patch-latent reconstruction"
+    },
+    {
+      "model": "A3_small_residual",
+      "latent_representation_assumption": "CHW spatial map [B,384,16,16]",
+      "action_conditioning": "same split action conditioning as A0",
+      "spatial_modeling_capacity": "affine warp plus two depthwise-separable spatial FiLM residual blocks; local patch mixing",
+      "temporal_horizon_capacity": "autoregressive H8 with original A0 mixed objective",
+      "strengths": "best H1/H8/path/norm/hard-subset latent accuracy among accepted stable models",
+      "likely_failure_mode": "still local, no global patch-token attention; latency higher",
+      "compatibility_with_dino_output": "current best fit; uses spatial patch structure but may still under-model long-range DINO token relations"
+    },
+    {
+      "model": "A3_mid_hmix",
+      "latent_representation_assumption": "same as A3 with wider/deeper residual",
+      "action_conditioning": "same split features",
+      "spatial_modeling_capacity": "more residual capacity than A3_small",
+      "temporal_horizon_capacity": "H-mixed objective, multi-seed phase2 in EHMD report",
+      "strengths": "best H8 endpoint NMSE among A3/EHMD phase2 mean; strong hard subsets",
+      "likely_failure_mode": "path NMSE and H8 norm ratio worse than historical A3_small; H1 worse",
+      "compatibility_with_dino_output": "promising but uncertain; capacity may help H8 while hurting norm/path without better regularization"
+    },
+    {
+      "model": "A3_EHMD variants",
+      "latent_representation_assumption": "A3-style latent map plus frozen endpoint probe auxiliary",
+      "action_conditioning": "same split features",
+      "spatial_modeling_capacity": "small/mid residual variants",
+      "temporal_horizon_capacity": "H-mixed + endpoint/delta variants",
+      "strengths": "endpoint translation/rotation and endpoint correlation improve substantially",
+      "likely_failure_mode": "endpoint objective pulls latent away from true future DINO representation; H8/path/norm regress",
+      "compatibility_with_dino_output": "not suitable for current latent reconstruction target"
+    },
+    {
+      "model": "A3_CAGE variants",
+      "latent_representation_assumption": "A3-style latent map plus constrained endpoint auxiliary/probes/capacity sweeps",
+      "action_conditioning": "same split features",
+      "spatial_modeling_capacity": "mid/wider/deeper residual variants",
+      "temporal_horizon_capacity": "H8 latent objective plus endpoint auxiliary schedules/caps",
+      "strengths": "independent endpoint probe also improves; not just P_train hacking",
+      "likely_failure_mode": "latent filter fails; norm shrinks; endpoint gradients large and mildly conflicting",
+      "compatibility_with_dino_output": "not promoted; useful evidence that endpoint proxy is not enough"
+    }
+  ],
+  "result_summary": [
+    {
+      "model": "E1_mixed_h4_h8",
+      "h1_nmse": 0.30818972825848806,
+      "h8_nmse": 0.5298770521430002,
+      "path_nmse": 0.44610027304810024,
+      "h8_norm_ratio": 0.8069685991259589,
+      "turning_h8_nmse": 0.6021260742260062,
+      "strongest_h8_nmse": 0.6065328403523094,
+      "high_delta_h8_nmse": 0.5918427355911421,
+      "reverse_h8_gap": -8.814441769019417e-05,
+      "reverse_path_gap": 0.029095192264387573,
+      "delta_reverse_gap": 0.042386569406675255,
+      "endpoint_corr": -0.06283462063268011,
+      "zero_gap": 0.15960270198790924,
+      "shuffle_gap": 0.04233623393203901,
+      "latency_ms": 21.07693799189292,
+      "params": 93925,
+      "decision": "stable predecessor; superseded"
+    },
+    {
+      "model": "A0_split",
+      "h1_nmse": 0.30714741871486406,
+      "h8_nmse": 0.5241850304646768,
+      "path_nmse": 0.4428222432084706,
+      "h8_norm_ratio": 0.7844745934657429,
+      "turning_h8_nmse": 0.5972680924595266,
+      "strongest_h8_nmse": 0.5923177578993011,
+      "high_delta_h8_nmse": 0.5879751529166664,
+      "reverse_h8_gap": 0.0008163995824862218,
+      "reverse_path_gap": 0.03176057160548542,
+      "delta_reverse_gap": 0.044721373181412186,
+      "endpoint_corr": 0.13479326673043016,
+      "zero_gap": 0.1699735396474168,
+      "shuffle_gap": 0.046433687911949295,
+      "latency_ms": 22.131353995064273,
+      "params": 94501,
+      "decision": "accepted lightweight baseline"
+    },
+    {
+      "model": "A2_delta_cos_lam005",
+      "h1_nmse": 0.3101178018776514,
+      "h8_nmse": 0.5235804783153362,
+      "path_nmse": 0.44371660032134125,
+      "h8_norm_ratio": 0.784764260377573,
+      "turning_h8_nmse": 0.60166544046091,
+      "strongest_h8_nmse": 0.5993267574854064,
+      "high_delta_h8_nmse": 0.5916751277619514,
+      "reverse_h8_gap": 0.0016854275827822478,
+      "reverse_path_gap": 0.03535275490603585,
+      "delta_reverse_gap": 0.049458394124024155,
+      "endpoint_corr": 0.25624003710523596,
+      "zero_gap": 0.1452264168124268,
+      "shuffle_gap": 0.052424514261276825,
+      "latency_ms": 4.20695636421442,
+      "params": 94501,
+      "decision": "diagnostic/conditional; not promoted"
+    },
+    {
+      "model": "A1b_mixed_path",
+      "h1_nmse": 0.30788368911337294,
+      "h8_nmse": 0.5211114763025788,
+      "path_nmse": 0.4414440117020538,
+      "h8_norm_ratio": 0.7870532052888386,
+      "turning_h8_nmse": 0.5947695411201837,
+      "strongest_h8_nmse": 0.5922105531943472,
+      "high_delta_h8_nmse": 0.5854544457102168,
+      "reverse_h8_gap": 0.000892873151578765,
+      "reverse_path_gap": 0.03213494136065677,
+      "delta_reverse_gap": 0.04594149051801018,
+      "endpoint_corr": 0.12172239127764288,
+      "zero_gap": 0.17181789756253146,
+      "shuffle_gap": 0.04677470784256424,
+      "latency_ms": 4.175897687673569,
+      "params": 94501,
+      "decision": "positive ablation; not promoted"
+    },
+    {
+      "model": "A3_small_residual",
+      "h1_nmse": 0.29850489133462793,
+      "h8_nmse": 0.5038708272943462,
+      "path_nmse": 0.426668468106916,
+      "h8_norm_ratio": 0.8145051582351975,
+      "turning_h8_nmse": 0.5697109023298043,
+      "strongest_h8_nmse": 0.5746288770123532,
+      "high_delta_h8_nmse": 0.5578481046401936,
+      "reverse_h8_gap": 0.0010920109740201979,
+      "reverse_path_gap": 0.041255304940800736,
+      "delta_reverse_gap": 0.06243879175272541,
+      "endpoint_corr": 0.1474221008680774,
+      "zero_gap": 0.16257117694054823,
+      "shuffle_gap": 0.06741795894028484,
+      "latency_ms": 6.484531797468662,
+      "params": 135207,
+      "decision": "current strongest stable latent predictor; keep baseline"
+    },
+    {
+      "model": "A3_mid_hmix_phase2_mean",
+      "h1_nmse": 0.3245227223235196,
+      "h8_nmse": 0.5029651884907397,
+      "path_nmse": 0.43947663134782783,
+      "h8_norm_ratio": 0.8012633544307399,
+      "turning_h8_nmse": 0.5623026306646457,
+      "strongest_h8_nmse": 0.5722887733874962,
+      "high_delta_h8_nmse": 0.5532052840875542,
+      "reverse_h8_gap": 0.01189550999048594,
+      "reverse_path_gap": 0.02473869637230744,
+      "delta_reverse_gap": 0.03342438957109544,
+      "endpoint_corr": 0.38324903808345767,
+      "zero_gap": 0.11846378317849648,
+      "shuffle_gap": 0.05037943705700446,
+      "latency_ms": 10.307886948188147,
+      "params": 243831.0,
+      "endpoint_h8_translation_rmse": 1.1581662893295288,
+      "endpoint_h8_rotation_mae": 0.49301090836524963,
+      "decision": "FAIL_HIGH_ACCURACY"
+    },
+    {
+      "model": "A3_mid_ehmd_delta001_phase2_mean",
+      "h1_nmse": 0.34697475667946165,
+      "h8_nmse": 0.5609775175506941,
+      "path_nmse": 0.48412874967291736,
+      "h8_norm_ratio": 0.8322724058936183,
+      "turning_h8_nmse": 0.6346499776638649,
+      "strongest_h8_nmse": 0.6379102630573407,
+      "high_delta_h8_nmse": 0.6323081083271815,
+      "reverse_h8_gap": 0.012383978735577237,
+      "reverse_path_gap": 0.021230663870267823,
+      "delta_reverse_gap": 0.024638119167175846,
+      "endpoint_corr": 0.46180034891899385,
+      "zero_gap": 0.03314368469991546,
+      "shuffle_gap": 0.03749991606039125,
+      "latency_ms": 10.292767857511839,
+      "params": 243831.0,
+      "endpoint_h8_translation_rmse": 0.3790350755055745,
+      "endpoint_h8_rotation_mae": 0.26610610882441205,
+      "decision": "FAIL_HIGH_ACCURACY endpoint/delta representative"
+    },
+    {
+      "model": "A3_CAGE_best_endpoint_lam1e-3",
+      "h1_nmse": 0.3042663465350178,
+      "h8_nmse": 0.5073291734400867,
+      "path_nmse": 0.433363227740578,
+      "h8_norm_ratio": 0.7662638999197794,
+      "turning_h8_nmse": 0.5646698286999827,
+      "strongest_h8_nmse": 0.5728766060712045,
+      "high_delta_h8_nmse": 0.5506416140259176,
+      "reverse_h8_gap": 0.012071572714023761,
+      "reverse_path_gap": 0.03193540687578312,
+      "delta_reverse_gap": 0.046232712873514145,
+      "endpoint_corr": 0.3637236774622498,
+      "zero_gap": 0.12845071162218633,
+      "shuffle_gap": 0.05046564124632573,
+      "latency_ms": 10.467351414263248,
+      "params": 380103,
+      "endpoint_h8_translation_rmse": 0.8653608560562134,
+      "endpoint_h8_rotation_mae": 0.4194202721118927,
+      "decision": "REJECT_ENDPOINT_REGRESSION"
+    },
+    {
+      "model": "A3_CAGE_best_capacity_width2p0",
+      "h1_nmse": 0.3043143608163624,
+      "h8_nmse": 0.5064439091669477,
+      "path_nmse": 0.433125218619471,
+      "h8_norm_ratio": 0.7730411401261454,
+      "turning_h8_nmse": 0.5641431918610698,
+      "strongest_h8_nmse": 0.5724007853290491,
+      "high_delta_h8_nmse": 0.5498888770091361,
+      "reverse_h8_gap": 0.011790774963997505,
+      "reverse_path_gap": 0.03180971639095873,
+      "delta_reverse_gap": 0.04630257243263549,
+      "endpoint_corr": 0.3594692659401394,
+      "zero_gap": 0.12486773281209711,
+      "shuffle_gap": 0.04991070164934448,
+      "latency_ms": 10.225719772279263,
+      "params": 380103,
+      "endpoint_h8_translation_rmse": 1.1665493249893188,
+      "endpoint_h8_rotation_mae": 0.4946625232696533,
+      "decision": "REJECT_ENDPOINT_REGRESSION"
+    }
+  ],
+  "accepted_current_baseline": "A3_small_residual as strongest stable latent predictor; A0_split as lightweight baseline",
+  "rejected_models": [
+    "A3_EHMD_v1 endpoint variants",
+    "A3_CAGE_v1 endpoint auxiliary variants",
+    "A1_path",
+    "A1b_mixed_path as replacements",
+    "A2_delta_cos_lam005 as primary model"
+  ],
+  "uncertain_conclusions": [
+    "CAGE capacity-scaling invalidity is weakened by A3_small_repro_A0obj not reproducing historical A3_small_residual",
+    "A3_mid_hmix may be useful but needs clean reproduction outside EHMD/CAGE protocol",
+    "Endpoint objective conflict is strong evidence for current implementation, not a theorem against all planner-facing heads"
+  ],
+  "failure_modes": [
+    {
+      "mode": "A0 H-growth error",
+      "evidence": "A0 H8 NMSE 0.524 vs H1 0.307; model is affine warp + one 1x1 FiLM residual repeated autoregressively",
+      "likely_cause": "action geometry visible, but residual cannot model enough local/global patch-token dynamics; autoregressive errors compound"
+    },
+    {
+      "mode": "A2 improves geometry but not primary accuracy",
+      "evidence": "A2_lam005 endpoint corr 0.256 vs A0 0.135 and path reverse gap 0.035 vs 0.032, but path NMSE 0.4437 is worse than A0 0.4428 and H1 regresses",
+      "likely_cause": "loss changes sensitivity without increasing representational capacity; delta direction can conflict with absolute patch-token target"
+    },
+    {
+      "mode": "A3_small improves latent prediction",
+      "evidence": "A3_small H8 0.5039/path 0.4267 vs A0 0.5242/0.4428, H8 norm 0.8145 vs 0.7845, hard subsets all improve",
+      "likely_cause": "depthwise spatial residual adds local patch mixing over DINO grid while preserving A0 action conditioning and warp prior"
+    },
+    {
+      "mode": "A3_mid/capacity ambiguity",
+      "evidence": "A3_mid_hmix phase2 H8 0.5030 near A3_small, hard subsets improve, but path 0.4395 and norm 0.8013 are worse than A3_small; CAGE A3_small_repro_A0obj H8 0.5319 failed to reproduce original A3_small",
+      "likely_cause": "capacity and protocol/seed/checkpoint conditions are confounded; cannot conclude capacity scaling is invalid"
+    },
+    {
+      "mode": "Endpoint auxiliary harms latent rollout",
+      "evidence": "EHMD endpoint RMSE drops to ~0.38-0.41 in endpoint variants but H8/path regress to 0.56-0.59/0.48-0.50; CAGE best endpoint improves P_eval but fails latent filter",
+      "likely_cause": "endpoint probe target is a low-dimensional proxy; gradients are large and mildly conflict with latent gradients, encouraging latent states that decode pose but no longer match true DINO future features"
+    },
+    {
+      "mode": "Current family may under-model full patch-token structure",
+      "evidence": "canonical target is 256 patch tokens x 384 dims; A0 uses 1x1 residual and A3_small only local depthwise spatial mixing",
+      "likely_cause": "DINO patch tokens contain semantic/spatial relations that may need patch attention, recurrent state, or state-space/global token mixing"
+    }
+  ],
+  "literature_solution_map": [
+    {
+      "direction": "DINO-WM style patch-token world model",
+      "reference": "https://arxiv.org/abs/2411.04983",
+      "problem_solved": "predict future DINOv2 patch features directly for goal-conditioned planning without image reconstruction",
+      "fit": "very high; current target is already x_norm_patchtokens grid",
+      "local_changes": "medium/new branch: token/patch backbone, action-conditioned transition over [256,384], patch/pos embeddings, H1-H8 loss",
+      "stage": "before planner/ranker; ideal next backbone",
+      "risk": "overfit small 80-trajectory dataset; higher compute",
+      "expected_gain": "better long-range patch interactions and DINO-compatible dynamics"
+    },
+    {
+      "direction": "Navigation World Models / candidate rollout ranking",
+      "reference": "https://arxiv.org/abs/2412.03572",
+      "problem_solved": "rank/simulate candidate navigation futures using a visual world model",
+      "fit": "later-stage fit; current dataset too small and current target not video generation",
+      "local_changes": "new branch after stronger world model: candidate sampler/ranker, goal features, trajectory scoring",
+      "stage": "after latent model is stronger",
+      "risk": "premature ranking can hide dynamics errors",
+      "expected_gain": "planner-aligned evaluation once dynamics are trustworthy"
+    },
+    {
+      "direction": "TD-MPC2 style task-oriented latent dynamics",
+      "reference": "https://arxiv.org/abs/2310.16828",
+      "problem_solved": "decoder-free latent dynamics optimized with value/reward/task heads",
+      "fit": "medium later; we lack reward/value labels now",
+      "local_changes": "medium/new branch: add compact projection, value/goal heads, planning objective",
+      "stage": "after target/task definition",
+      "risk": "could optimize scoring before latent prediction is reliable",
+      "expected_gain": "planner-facing sufficiency rather than pure feature reconstruction"
+    },
+    {
+      "direction": "Dreamer/PlaNet recurrent latent state",
+      "reference": "https://arxiv.org/abs/2301.04104",
+      "problem_solved": "memory and temporal belief state for long-horizon imagination",
+      "fit": "medium; useful if H-growth error reflects missing temporal state",
+      "local_changes": "medium: ConvGRU/RSSM over patch-map or compact state, train H1-H8 prediction",
+      "stage": "before or alongside stronger backbone",
+      "risk": "posterior/prior machinery may be heavy for small data",
+      "expected_gain": "better temporal consistency and error accumulation control"
+    },
+    {
+      "direction": "JEPA-style predictive representation",
+      "reference": "https://arxiv.org/abs/2301.08243",
+      "problem_solved": "predict representation targets without reconstructing pixels",
+      "fit": "high conceptually; current setup already predicts embeddings",
+      "local_changes": "small/medium: masked patch prediction, predictor head, stop-grad target variants, robust representation loss",
+      "stage": "before planner/ranker",
+      "risk": "mask/predictor objectives may dilute exact future latent accuracy",
+      "expected_gain": "more semantic and less pixel-noise-sensitive latent prediction"
+    },
+    {
+      "direction": "Slot/object-centric latent dynamics",
+      "reference": "https://arxiv.org/abs/2006.15055",
+      "problem_solved": "bind patch features into object/region slots and model object motion",
+      "fit": "uncertain; RECON navigation scenes may not have clean moving objects but DINO patches preserve semantic layout",
+      "local_changes": "new branch: slot encoder over patch tokens, action-conditioned slot transition, decode/project back to patches for loss",
+      "stage": "after patch-token audit/visualization",
+      "risk": "slot collapse or no object structure in data",
+      "expected_gain": "better compositional scene dynamics if objects/landmarks matter"
+    },
+    {
+      "direction": "ConvGRU / recurrent patch-map dynamics",
+      "reference": "local architecture direction",
+      "problem_solved": "adds hidden temporal state and local spatial recurrence without full transformer",
+      "fit": "high minimal next step for H-growth error",
+      "local_changes": "medium: ConvGRU cell over 16x16 maps with 9D FiLM/action injection; train absolute future patch latents",
+      "stage": "next branch or branch B-lite",
+      "risk": "latency and overfit; may still lack global token attention",
+      "expected_gain": "improved H4-H8 path while preserving patch grid"
+    },
+    {
+      "direction": "Transformer / sequence attention over patch tokens",
+      "reference": "DINO-WM-adjacent local direction",
+      "problem_solved": "global patch-token interactions and action-conditioned token update",
+      "fit": "very high for full DINO patch-token target",
+      "local_changes": "medium/high: flatten 16x16 tokens, add 2D pos embedding, action tokens/FiLM/adapters, residual prediction",
+      "stage": "most rational ambitious next branch",
+      "risk": "data size and compute; needs regularization",
+      "expected_gain": "directly addresses mismatch between full patch-token geometry and local CNN residual"
+    },
+    {
+      "direction": "Latent diffusion / denoising future latent",
+      "reference": "https://arxiv.org/html/2505.11528v2",
+      "problem_solved": "multimodal future prediction where deterministic NMSE oversmooths",
+      "fit": "later; current evaluation is deterministic H1-H8 NMSE",
+      "local_changes": "new branch: noise schedule in latent space, conditional denoiser, sampling metrics",
+      "stage": "after deterministic token model baseline",
+      "risk": "complex, expensive, harder to compare with NMSE",
+      "expected_gain": "handles multimodal futures if deterministic model saturates"
+    },
+    {
+      "direction": "Low-rank adapters / hypernetwork action updates",
+      "reference": "local architecture direction",
+      "problem_solved": "more expressive action-conditioned channel/token update at small parameter cost",
+      "fit": "high for incremental A3 continuation",
+      "local_changes": "small/medium: action-conditioned low-rank channel mixing or dynamic depthwise kernels in A3 residual",
+      "stage": "minimal safe continuation",
+      "risk": "may remain too local",
+      "expected_gain": "better action sensitivity without full transformer cost"
+    },
+    {
+      "direction": "Planner-facing projection/goal heads",
+      "reference": "TD-MPC/NWM-aligned direction",
+      "problem_solved": "learn scoring features rather than only exact DINO reconstruction",
+      "fit": "later; no planner/ranker labels yet",
+      "local_changes": "medium: frozen dynamics plus goal-distance/value projection heads, ranking data protocol",
+      "stage": "after next dynamics branch",
+      "risk": "premature objective can repeat endpoint-proxy conflict",
+      "expected_gain": "connects world model to downstream trajectory scoring"
+    }
+  ],
+  "recommended_next_branches": [
+    {
+      "rank": "A",
+      "name": "A3_tokenlite",
+      "goal": "minimal safe continuation that keeps A3_small baseline and improves DINO compatibility",
+      "architecture": "A3_small + lightweight token/channel adapter: local depthwise block plus low-rank action-conditioned channel mixing or one shallow patch-token attention block",
+      "training_target": "absolute future patch_latents H1-H8 with current NMSE+cosine mixed objective; no endpoint loss",
+      "required_data_audit": "patch-token variance/PCA and train/test latent scale check; verify no latent normalization mismatch",
+      "success_metrics": "beat A3_small on H8 NMSE/path NMSE/H8 norm/hard subsets with action gaps positive and latency bounded",
+      "why_addresses_failures": "adds capacity where A3 helps while avoiding endpoint-proxy conflict",
+      "complexity": "small-medium",
+      "failure_risks": "may not add enough global token modeling; could overfit small data"
+    },
+    {
+      "rank": "B",
+      "name": "PatchToken Transformer / DINO-WM-lite",
+      "goal": "model the actual 256-token DINO patch grid with global token interactions",
+      "architecture": "flatten [16,16,384] to 256 tokens, add 2D pos embeddings and action tokens/FiLM, shallow transformer or Perceiver-style block, residual absolute latent prediction",
+      "training_target": "true future x_norm_patchtokens grid H1-H8; optional masked patch auxiliary; no endpoint loss",
+      "required_data_audit": "token covariance, spatial smoothness, per-patch error heatmaps, data-size/regularization study",
+      "success_metrics": "clear H8/path improvement over A3_small, better hard subsets, stable norm ratio, improved per-patch error maps",
+      "why_addresses_failures": "directly targets full DINO patch-token structure that A0/A3 only approximate locally",
+      "complexity": "medium-high",
+      "failure_risks": "80 trajectories may be too small; latency and overfit"
+    },
+    {
+      "rank": "C",
+      "name": "Planner-facing latent scoring branch",
+      "goal": "prepare ranking once dynamics are reliable",
+      "architecture": "freeze or warm-start best dynamics; add goal-distance/value/ranking projection heads using predicted DINO latents",
+      "training_target": "latent prediction remains primary; ranking/scoring heads trained only when goal/candidate protocol is defined",
+      "required_data_audit": "define planner task labels, candidate trajectory generation, goal feature distance validity",
+      "success_metrics": "ranking agreement and planning success, not just endpoint proxy",
+      "why_addresses_failures": "moves endpoint/goal objectives out of dynamics loss to avoid corrupting latent prediction",
+      "complexity": "medium",
+      "failure_risks": "premature scoring can hide world-model errors; needs task protocol"
+    }
+  ]
+}
