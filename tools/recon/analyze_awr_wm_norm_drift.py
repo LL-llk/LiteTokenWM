@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from recon_latents import ActionNormalizer, count_parameters  # noqa: E402
 from recon_latents.io import read_json, write_json  # noqa: E402
-from run_latent_action_ablations import CachedLatentWindowDataset, make_subset_thresholds  # noqa: E402
+from latent_window_utils import CachedLatentWindowDataset, make_subset_thresholds  # noqa: E402
 from run_latent_warp_diagnostic import VariantSpec, build_model, prepare_actions  # noqa: E402
 
 

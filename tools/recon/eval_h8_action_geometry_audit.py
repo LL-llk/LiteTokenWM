@@ -27,7 +27,7 @@ from eval_awr_wm_h8_action_diagnostics import (  # noqa: E402
     transform_raw_actions,
     window_metrics,
 )
-from run_latent_action_ablations import CachedLatentWindowDataset  # noqa: E402
+from latent_window_utils import CachedLatentWindowDataset  # noqa: E402
 
 
 GEOMETRY_ACTION_MODES = [

@@ -31,7 +31,7 @@ from recon_latents import (  # noqa: E402
     select_action_dims,
 )
 from recon_latents.io import read_json, write_json  # noqa: E402
-from run_latent_action_ablations import CachedLatentWindowDataset, make_subset_thresholds  # noqa: E402
+from latent_window_utils import CachedLatentWindowDataset, make_subset_thresholds  # noqa: E402
 
 
 PARAM_NAMES = ["rotation", "log_scale", "tx", "ty"]

@@ -25,7 +25,7 @@ from run_awr_wm_actioncond_v1_a0_split import (  # noqa: E402
     load_a0_record,
     load_e1_record,
 )
-from run_latent_action_ablations import CachedLatentWindowDataset  # noqa: E402
+from latent_window_utils import CachedLatentWindowDataset  # noqa: E402
 
 
 DEFAULT_A0_CHECKPOINT = Path("checkpoints/recon_awr_wm_actioncond_v1/a0_split/best.pt")

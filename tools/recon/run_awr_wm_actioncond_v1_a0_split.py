@@ -32,7 +32,7 @@ from recon_latents import (  # noqa: E402
     build_actioncond_v1_features,
 )
 from recon_latents.io import read_json, write_json  # noqa: E402
-from run_latent_action_ablations import CachedLatentWindowDataset  # noqa: E402
+from latent_window_utils import CachedLatentWindowDataset  # noqa: E402
 from run_latent_warp_diagnostic import VariantSpec, build_model  # noqa: E402
 
 

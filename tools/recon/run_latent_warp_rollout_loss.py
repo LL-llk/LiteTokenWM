@@ -22,7 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from recon_latents import ActionNormalizer, IdentityBaseline, count_parameters, select_action_dims  # noqa: E402
 from recon_latents.io import read_json, write_json  # noqa: E402
-from run_latent_action_ablations import CachedLatentWindowDataset, make_subset_thresholds  # noqa: E402
+from latent_window_utils import CachedLatentWindowDataset, make_subset_thresholds  # noqa: E402
 from run_latent_warp_diagnostic import (  # noqa: E402
     CRITICAL_BASELINES,
     MetricTotals,

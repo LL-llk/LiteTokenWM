@@ -23,11 +23,13 @@ from recon_latents import (  # noqa: E402
     ACTIONCOND_V1_FEATURE_NAMES,
     ActionAffineWarpResidualActionCondV1A3Small,
     ActionNormalizer,
+    build_actioncond_v1_features,
     count_parameters,
 )
 from recon_latents.io import write_json  # noqa: E402
 from benchmark_actioncond_v1_latency import (  # noqa: E402
     benchmark_a0 as benchmark_actioncond_record,
+    build_actioncond_v1_features_reference,
     load_inputs as load_latency_inputs,
 )
 from run_awr_wm_actioncond_v1_a0_split import (  # noqa: E402
@@ -54,11 +56,7 @@ from run_awr_wm_actioncond_v1_a0_split import (  # noqa: E402
     set_seed,
     stats,
 )
-from run_awr_wm_actioncond_v1_a1_path import (  # noqa: E402
-    feature_builder_correctness,
-    fmt_optional,
-)
-from run_latent_action_ablations import CachedLatentWindowDataset  # noqa: E402
+from latent_window_utils import CachedLatentWindowDataset  # noqa: E402
 
 
 A0_CHECKPOINT = Path("checkpoints/recon_awr_wm_actioncond_v1/a0_split/best.pt")
@@ -78,7 +76,7 @@ CONTENT_MODES = [
     "gaussian_noisy_actions_0_5x",
     "gaussian_noisy_actions_1_0x",
 ]
-COMPARISON_MODELS = ["E1_mixed_h4_h8", "A0_split", "A2_delta_cos_lam005", "A1b_mixed_path", "A3_small_residual"]
+COMPARISON_MODEL_ORDER = ["E1_mixed_h4_h8", "A0_split", "A2_delta_cos_lam005", "A1b_mixed_path", "A3_small_residual"]
 
 
 def main() -> None:
@@ -104,16 +102,22 @@ def main() -> None:
 
     e1_record = load_e1_record(args.e1_checkpoint, eval_device)
     a0_record = load_a0_record(args.a0_checkpoint, eval_device)
-    a2_record = load_a0_record(args.a2_checkpoint, eval_device)
-    a1b_record = load_a0_record(args.a1b_checkpoint, eval_device)
     a3_record = load_a3_record(Path(trained["checkpoint_path"]), eval_device)
     records = {
         "E1_mixed_h4_h8": e1_record,
         "A0_split": a0_record,
-        "A2_delta_cos_lam005": a2_record,
-        "A1b_mixed_path": a1b_record,
         "A3_small_residual": a3_record,
     }
+    optional_comparisons: dict[str, str] = {}
+    if args.a2_checkpoint.exists():
+        records["A2_delta_cos_lam005"] = load_a0_record(args.a2_checkpoint, eval_device)
+    else:
+        optional_comparisons["A2_delta_cos_lam005"] = f"missing checkpoint: {args.a2_checkpoint}"
+    if args.a1b_checkpoint.exists():
+        records["A1b_mixed_path"] = load_a0_record(args.a1b_checkpoint, eval_device)
+    else:
+        optional_comparisons["A1b_mixed_path"] = f"missing checkpoint: {args.a1b_checkpoint}"
+    model_order = [name for name in COMPARISON_MODEL_ORDER if name in records]
     context = build_eval_context(test_ds, args)
     evals = {
         name: evaluate_record(record, test_loader, context, e1_record.normalizer.std, args, eval_device)
@@ -162,6 +166,8 @@ def main() -> None:
         },
         "training": trained,
         "models": evals,
+        "model_order": model_order,
+        "optional_comparisons": optional_comparisons,
         "robust_latency_h8": robust_latency,
         "decision": decision,
     }
@@ -325,6 +331,29 @@ def train_epoch_a3(
             len(z_t),
         )
     return totals.compute()
+
+
+@torch.no_grad()
+def feature_builder_correctness(record: ModelRecord, dataset: CachedLatentWindowDataset, args: argparse.Namespace, device: str) -> dict[str, Any]:
+    sample_count = min(args.eval_batch_size, len(dataset))
+    samples = [dataset[index] for index in range(sample_count)]
+    z = torch.stack([sample["z_t"] for sample in samples], dim=0).to(device=device, dtype=torch.float32)
+    raw = torch.stack([sample["actions"] for sample in samples], dim=0).to(device=device, dtype=torch.float32)
+    features_vec = build_actioncond_v1_features(raw, horizon=args.horizon)
+    features_ref = build_actioncond_v1_features_reference(raw)
+    feature_diff = torch.max(torch.abs(features_vec - features_ref)).detach().cpu().item()
+    pred_vec = record.model.rollout(z, record.normalizer.transform(features_vec))
+    pred_ref = record.model.rollout(z, record.normalizer.transform(features_ref))
+    prediction_diff = torch.max(torch.abs(pred_vec - pred_ref)).detach().cpu().item()
+    return {
+        "feature_shape": list(features_vec.shape),
+        "all_features_finite": bool(torch.isfinite(features_vec).all()),
+        "feature_max_abs_diff_vs_loop_reference": float(feature_diff),
+        "prediction_max_abs_diff_vs_loop_reference": float(prediction_diff),
+        "features_match_reference": bool(feature_diff <= args.feature_check_tolerance),
+        "predictions_match_reference": bool(prediction_diff <= args.feature_check_tolerance),
+        "tolerance": float(args.feature_check_tolerance),
+    }
 
 
 def load_a3_record(path: Path, device: str) -> ModelRecord:
@@ -534,6 +563,10 @@ def server_summary(device: str) -> dict[str, Any]:
     return payload
 
 
+def fmt_optional(value: float | None) -> str:
+    return "n/a" if value is None else f"{value:.6f}"
+
+
 def render_markdown(report: dict[str, Any]) -> str:
     decision = report["decision"]
     lines = [
@@ -547,7 +580,9 @@ def render_markdown(report: dict[str, Any]) -> str:
         "",
         "## Context",
         "",
-        "`A0_split` is the accepted lightweight H8 ActionCond-v1 baseline because it fixed the main action-conditioning weakness with 9D ActionCond features while preserving the original 3D local action for the affine warp branch. `A2_delta_cos_lam005` improved delta/geometry sensitivity but did not pass the primary accuracy gate, suggesting a transition-capacity bottleneck rather than only a loss-design issue.",
+        "`A0_split` is the accepted lightweight H8 ActionCond-v1 baseline because it fixed the main action-conditioning weakness with 9D ActionCond features while preserving the original 3D local action for the affine warp branch.",
+        "",
+        optional_comparison_block(report),
         "",
         "## A3 Architecture",
         "",
@@ -586,7 +621,7 @@ def render_markdown(report: dict[str, Any]) -> str:
 
 def stepwise_table(report: dict[str, Any]) -> str:
     lines = ["| model | metric | H1 | H2 | H3 | H4 | H5 | H6 | H7 | H8 | path |", "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
-    for name in COMPARISON_MODELS:
+    for name in report["model_order"]:
         true = report["models"][name]["modes"]["true_actions"]["all"]
         for key, label, path_key in [
             ("stepwise_nmse", "NMSE", "path_nmse"),
@@ -602,7 +637,7 @@ def stepwise_table(report: dict[str, Any]) -> str:
 
 def subset_table(report: dict[str, Any]) -> str:
     lines = ["| model | subset | count | H8 NMSE |", "|---|---|---:|---:|"]
-    for name in ["A0_split", "A2_delta_cos_lam005", "A3_small_residual"]:
+    for name in [model for model in ["A0_split", "A2_delta_cos_lam005", "A3_small_residual"] if model in report["models"]]:
         true = report["models"][name]["modes"]["true_actions"]
         for subset in SUBSETS:
             row = true[subset]
@@ -615,7 +650,7 @@ def diagnostic_table(report: dict[str, Any]) -> str:
         "| model | high-geom endpoint reverse gap | path reverse gap | delta reverse gap | endpoint SE2 -> H8 corr | zero gap | shuffle gap | repeat gap | noise0.5 gap | noise1.0 gap |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
-    for name in ["A0_split", "A2_delta_cos_lam005", "A3_small_residual"]:
+    for name in [model for model in ["A0_split", "A2_delta_cos_lam005", "A3_small_residual"] if model in report["models"]]:
         model = report["models"][name]
         reverse = model["action_gaps"]["reversed_action_sequence"]
         high_gap = min(reverse[subset]["h8_final_nmse"]["mean"] for subset in GEOMETRY_SUBSETS)
@@ -635,7 +670,7 @@ def diagnostic_table(report: dict[str, Any]) -> str:
 
 def engineering_table(report: dict[str, Any]) -> str:
     lines = ["| model | params | median H8 ms | robust overhead vs A0 | finite | warp saturation |", "|---|---:|---:|---:|---:|---:|"]
-    for name in ["A0_split", "A2_delta_cos_lam005", "A3_small_residual"]:
+    for name in [model for model in ["A0_split", "A2_delta_cos_lam005", "A3_small_residual"] if model in report["models"]]:
         model = report["models"][name]
         lat = model["latency_h8"]
         if name == "A3_small_residual":
@@ -647,6 +682,15 @@ def engineering_table(report: dict[str, Any]) -> str:
             f"{overhead * 100.0:+.3f}% | `{model['finite_prediction_check']}` | "
             f"{model['warp_parameter_stats']['any_saturation_fraction']:.6f} |"
         )
+    return "\n".join(lines)
+
+
+def optional_comparison_block(report: dict[str, Any]) -> str:
+    skipped = report.get("optional_comparisons", {})
+    if not skipped:
+        return "Optional historical comparisons were available and included."
+    lines = ["Optional historical comparisons skipped because their archived checkpoints are not in the live checkpoint tree:"]
+    lines.extend(f"- `{name}`: {reason}" for name, reason in skipped.items())
     return "\n".join(lines)
 
 

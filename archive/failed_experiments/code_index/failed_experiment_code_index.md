@@ -1,40 +1,36 @@
 # Failed Experiment Code Index
 
-Keep these scripts and source files. They are needed to reproduce or understand the failed and superseded experiments.
+This index records failed or superseded experiment code that has been moved out of the main source/tooling structure. The code is retained for auditability, but should not be used as the current mainline path.
 
 ## Training / Sweep Scripts
 
-- `tools/recon/train_latent_baseline.py`
-- `tools/recon/run_latent_warp_diagnostic.py`
-- `tools/recon/run_latent_warp_rollout_loss.py`
-- `tools/recon/run_awr_wm_stable_sweep.py`
-- `tools/recon/run_awr_wm_actioncond_v1_a1_path.py`
-- `tools/recon/run_awr_wm_actioncond_v1_a1b_mixed_path.py`
-- `tools/recon/run_awr_wm_actioncond_v1_a2_delta_cos_sweep.py`
-- `tools/recon/run_awr_wm_actioncond_v1_a3_cage_sweep.py`
-- `tools/recon/run_awr_wm_actioncond_v1_a3_ehmd_sweep.py`
-- `tools/recon/run_awr_wm_actioncond_v1_a3_small_residual.py`
+- `archive/failed_experiments/code/tools/recon/run_awr_wm_actioncond_v1_a1_path.py`
+- `archive/failed_experiments/code/tools/recon/run_awr_wm_actioncond_v1_a1b_mixed_path.py`
+- `archive/failed_experiments/code/tools/recon/run_awr_wm_actioncond_v1_a2_delta_cos_sweep.py`
+- `archive/failed_experiments/code/tools/recon/run_awr_wm_actioncond_v1_a3_cage_sweep.py`
+- `archive/failed_experiments/code/tools/recon/run_awr_wm_actioncond_v1_a3_ehmd_sweep.py`
+- `archive/failed_experiments/code/tools/recon/run_latent_action_ablations.py`
+- `archive/failed_experiments/code/tools/recon/run_latent_3x3_diagnostic.py`
 
 ## Eval / Diagnostic Scripts
 
-- `tools/recon/eval_latent_baseline.py`
-- `tools/recon/benchmark_warp_inference.py`
-- `tools/recon/benchmark_actioncond_v1_latency.py`
-- `tools/recon/audit_3x3_sanity.py`
-- `tools/recon/audit_warp_parameters.py`
-- `tools/recon/audit_warp_sanity.py`
-- `tools/recon/eval_awr_wm_h8_action_diagnostics.py`
-- `tools/recon/eval_h8_action_geometry_audit.py`
-- `tools/recon/analyze_awr_wm_norm_drift.py`
+- `archive/failed_experiments/code/tools/recon/audit_3x3_sanity.py`
+
+## Configs
+
+- `archive/failed_experiments/code/configs/recon/ablate_action_dims.yaml`
+- `archive/failed_experiments/code/configs/recon/ablate_no_action.yaml`
+- `archive/failed_experiments/code/configs/recon/action_film_3x3_lite.yaml`
 
 ## Model / Dataset Code
 
-- `src/recon_latents/models.py`
-- `src/recon_latents/actions.py`
-- `src/recon_latents/dataset.py`
+- Removed from `src/recon_latents/models.py`: `NoAction3x3ResidualBaseline`, `ActionFiLM3x3Lite`.
+- Retained in `src/recon_latents/models.py`: A0 split, A3 small residual, warp/residual baselines, and parameter counting.
+- Extracted shared window helpers to `tools/recon/latent_window_utils.py` so mainline scripts no longer depend on the archived ablation runner.
 
 ## Notes
 
-- No code was archived or deleted.
-- Only non-main checkpoint artifacts were moved to `archive/failed_experiments/generated_outputs/`.
-- Current mainline code remains in place.
+- A0_split remains the lightweight H8 ActionCond-v1 baseline.
+- A3_small_residual remains as the high-accuracy, higher-latency positive branch.
+- A1/A1b/A2/CAGE/EHMD and 3x3/ablation code is out of the main tool tree.
+- No reports were moved or deleted.

@@ -20,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from recon_latents import build_actioncond_v1_features  # noqa: E402
 from recon_latents.io import write_json  # noqa: E402
-from run_latent_action_ablations import CachedLatentWindowDataset  # noqa: E402
+from latent_window_utils import CachedLatentWindowDataset  # noqa: E402
 from run_awr_wm_actioncond_v1_a0_split import (  # noqa: E402
     E1_CHECKPOINT,
     load_a0_record,
