@@ -1,0 +1,231 @@
+diff --git a/src/recon_latents/__init__.py b/src/recon_latents/__init__.py
+index 649316c..b1d1334 100644
+--- a/src/recon_latents/__init__.py
++++ b/src/recon_latents/__init__.py
+@@ -19,6 +19,7 @@ from .models import (
+     ActionAffineWarpResidual,
+     ActionAffineWarpResidualActionCondV1A0Split,
+     ActionAffineWarpResidualActionCondV1A3Small,
++    ActionAffineWarpResidualActionCondV1A3TokenLite,
+     Conv1x1FiLMResidualBaseline,
+     IdentityBaseline,
+     NoActionResidualBaseline,
+@@ -35,6 +36,7 @@ __all__ = [
+     "ActionAffineWarpResidual",
+     "ActionAffineWarpResidualActionCondV1A0Split",
+     "ActionAffineWarpResidualActionCondV1A3Small",
++    "ActionAffineWarpResidualActionCondV1A3TokenLite",
+     "Conv1x1FiLMResidualBaseline",
+     "IdentityBaseline",
+     "NoActionResidualBaseline",
+diff --git a/src/recon_latents/models.py b/src/recon_latents/models.py
+index 6260950..3ccc427 100644
+--- a/src/recon_latents/models.py
++++ b/src/recon_latents/models.py
+@@ -480,5 +480,206 @@ class ActionAffineWarpResidualActionCondV1A3Small(nn.Module):
+         return torch.stack(preds, dim=1)
+ 
+ 
++class ActionCondV1TokenLiteBlock(nn.Module):
++    """Depthwise + channel-MLP block with per-step ActionCond-v1 FiLM."""
++
++    def __init__(self, dim: int = 128, film_action_dim: int = 9, num_groups: int = 8, mlp_ratio: int = 4) -> None:
++        super().__init__()
++        self.depthwise = nn.Conv2d(dim, dim, kernel_size=3, padding=1, groups=dim)
++        self.norm1 = nn.GroupNorm(num_groups=num_groups, num_channels=dim)
++        self.film_mlp = nn.Sequential(
++            nn.Linear(film_action_dim, dim),
++            nn.SiLU(),
++            nn.Linear(dim, 2 * dim),
++        )
++        self.norm2 = nn.GroupNorm(num_groups=num_groups, num_channels=dim)
++        self.channel_mlp = nn.Sequential(
++            nn.Conv2d(dim, mlp_ratio * dim, kernel_size=1),
++            nn.GELU(),
++            nn.Conv2d(mlp_ratio * dim, dim, kernel_size=1),
++        )
++        self.act = nn.SiLU()
++        self.block_scale = nn.Parameter(torch.tensor(0.1, dtype=torch.float32))
++        nn.init.zeros_(self.film_mlp[-1].weight)
++        nn.init.zeros_(self.film_mlp[-1].bias)
++        nn.init.zeros_(self.channel_mlp[-1].weight)
++        nn.init.zeros_(self.channel_mlp[-1].bias)
++
++    def forward(self, x: torch.Tensor, film_features_t: torch.Tensor) -> torch.Tensor:
++        residual = x
++        h = self.act(self.norm1(self.depthwise(x)))
++        gamma, beta = self.film_mlp(film_features_t).chunk(2, dim=1)
++        h = h * (1.0 + gamma[:, :, None, None]) + beta[:, :, None, None]
++        h = self.channel_mlp(self.norm2(h))
++        return residual + self.block_scale * h
++
++
++class ActionCondV1TokenLiteAdapter(nn.Module):
++    """Small patch-token compatible adapter for A3 residual corrections."""
++
++    def __init__(
++        self,
++        channels: int = 384,
++        adapter_dim: int = 128,
++        film_action_dim: int = 9,
++        adapter_blocks: int = 2,
++        num_groups: int = 8,
++    ) -> None:
++        super().__init__()
++        if adapter_dim % num_groups != 0:
++            raise ValueError(f"adapter_dim={adapter_dim} must be divisible by num_groups={num_groups}")
++        self.channels = channels
++        self.adapter_dim = adapter_dim
++        self.film_action_dim = film_action_dim
++        self.adapter_blocks = adapter_blocks
++        self.reduce = nn.Conv2d(channels, adapter_dim, kernel_size=1)
++        self.blocks = nn.ModuleList(
++            [
++                ActionCondV1TokenLiteBlock(
++                    dim=adapter_dim,
++                    film_action_dim=film_action_dim,
++                    num_groups=num_groups,
++                )
++                for _ in range(adapter_blocks)
++            ]
++        )
++        self.expand = nn.Conv2d(adapter_dim, channels, kernel_size=1)
++        nn.init.zeros_(self.expand.weight)
++        nn.init.zeros_(self.expand.bias)
++
++    def forward(self, z_warp: torch.Tensor, film_features_t: torch.Tensor) -> torch.Tensor:
++        if film_features_t.ndim != 2 or film_features_t.shape[1] != self.film_action_dim:
++            raise ValueError(f"expected film features [B, {self.film_action_dim}], got {tuple(film_features_t.shape)}")
++        h = self.reduce(z_warp)
++        for block in self.blocks:
++            h = block(h, film_features_t)
++        return self.expand(h)
++
++
++class ActionAffineWarpResidualActionCondV1A3TokenLite(nn.Module):
++    """A3_small plus a zero-warm-start TokenLite adapter before the absolute output."""
++
++    def __init__(
++        self,
++        channels: int = 384,
++        warp_action_dim: int = 3,
++        film_action_dim: int = 9,
++        hidden_dim: int = 96,
++        residual_depth: int = 2,
++        adapter_dim: int = 128,
++        adapter_blocks: int = 2,
++        num_groups: int = 8,
++        warp_hidden_dim: int = 64,
++        rotation_bound: float = 0.35,
++        log_scale_bound: float = 0.10,
++        translation_bound: float = 0.35,
++    ) -> None:
++        super().__init__()
++        if warp_action_dim != 3:
++            raise ValueError(f"A3-tokenlite expects warp_action_dim=3, got {warp_action_dim}")
++        if film_action_dim < warp_action_dim:
++            raise ValueError("film_action_dim must include the leading warp action features")
++        self.channels = channels
++        self.warp_action_dim = warp_action_dim
++        self.film_action_dim = film_action_dim
++        self.hidden_dim = hidden_dim
++        self.residual_depth = residual_depth
++        self.adapter_dim = adapter_dim
++        self.adapter_blocks = adapter_blocks
++        self.warp = ActionAffineWarpOnly(
++            action_dim=warp_action_dim,
++            hidden_dim=warp_hidden_dim,
++            rotation_bound=rotation_bound,
++            log_scale_bound=log_scale_bound,
++            translation_bound=translation_bound,
++        )
++        self.in_proj = nn.Conv2d(channels, hidden_dim, kernel_size=1)
++        self.blocks = nn.ModuleList(
++            [
++                ActionCondV1SpatialResidualBlock(
++                    hidden_dim=hidden_dim,
++                    film_action_dim=film_action_dim,
++                    num_groups=num_groups,
++                )
++                for _ in range(residual_depth)
++            ]
++        )
++        self.act = nn.SiLU()
++        self.out_proj = nn.Conv2d(hidden_dim, channels, kernel_size=1)
++        self.alpha = nn.Parameter(torch.tensor(0.1, dtype=torch.float32))
++        self.tokenlite = ActionCondV1TokenLiteAdapter(
++            channels=channels,
++            adapter_dim=adapter_dim,
++            film_action_dim=film_action_dim,
++            adapter_blocks=adapter_blocks,
++            num_groups=num_groups,
++        )
++        self.tokenlite_scale = nn.Parameter(torch.tensor(0.05, dtype=torch.float32))
++        nn.init.zeros_(self.out_proj.weight)
++        nn.init.zeros_(self.out_proj.bias)
++
++    @property
++    def rotation_bound(self) -> float:
++        return self.warp.rotation_bound
++
++    @property
++    def log_scale_bound(self) -> float:
++        return self.warp.log_scale_bound
++
++    @property
++    def translation_bound(self) -> float:
++        return self.warp.translation_bound
++
++    def split_actions(self, action_features_t: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
++        if action_features_t.ndim != 2:
++            raise ValueError(f"expected per-step action features [B, A], got {tuple(action_features_t.shape)}")
++        if action_features_t.shape[1] != self.film_action_dim:
++            raise ValueError(f"expected film_action_dim={self.film_action_dim}, got {action_features_t.shape[1]}")
++        return action_features_t[:, : self.warp_action_dim], action_features_t
++
++    def base_correction(self, z_warp: torch.Tensor, film_features_t: torch.Tensor) -> torch.Tensor:
++        h = self.in_proj(z_warp)
++        for block in self.blocks:
++            h = block(h, film_features_t)
++        return self.out_proj(self.act(h))
++
++    def correction(self, z_warp: torch.Tensor, film_features_t: torch.Tensor) -> torch.Tensor:
++        return self.alpha * self.base_correction(z_warp, film_features_t) + self.tokenlite_scale * self.tokenlite(
++            z_warp,
++            film_features_t,
++        )
++
++    def forward(self, z_t: torch.Tensor, action_features_t: torch.Tensor) -> torch.Tensor:
++        warp_action_t, film_features_t = self.split_actions(action_features_t)
++        z_warp, _, _ = self.warp.warp(z_t, warp_action_t)
++        return z_warp + self.correction(z_warp, film_features_t)
++
++    def forward_with_diagnostics(self, z_t: torch.Tensor, action_features_t: torch.Tensor) -> dict[str, torch.Tensor]:
++        warp_action_t, film_features_t = self.split_actions(action_features_t)
++        z_warp, params, theta = self.warp.warp(z_t, warp_action_t)
++        base = self.base_correction(z_warp, film_features_t)
++        adapter = self.tokenlite(z_warp, film_features_t)
++        pred = z_warp + self.alpha * base + self.tokenlite_scale * adapter
++        return {
++            "pred": pred,
++            "z_warp": z_warp,
++            "params": params,
++            "theta": theta,
++            "base_correction": base,
++            "tokenlite_correction": adapter,
++            "correction": self.alpha * base + self.tokenlite_scale * adapter,
++        }
++
++    def rollout(self, z_t: torch.Tensor, action_features: torch.Tensor) -> torch.Tensor:
++        if action_features.ndim != 3:
++            raise ValueError(f"expected action features [B, H, A], got {tuple(action_features.shape)}")
++        current = z_t
++        preds = []
++        for t in range(action_features.shape[1]):
++            current = self(current, action_features[:, t])
++            preds.append(current)
++        return torch.stack(preds, dim=1)
++
++
+ def count_parameters(model: nn.Module) -> int:
+     return sum(param.numel() for param in model.parameters() if param.requires_grad)

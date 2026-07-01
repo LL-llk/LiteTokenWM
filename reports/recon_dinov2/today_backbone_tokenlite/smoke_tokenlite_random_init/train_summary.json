@@ -1,0 +1,34 @@
+{
+  "status": "complete",
+  "seed": 0,
+  "train_device": "cpu",
+  "eval_device": "cpu",
+  "best_checkpoint": "reports/recon_dinov2/today_backbone_tokenlite/smoke_tokenlite_random_init/checkpoints/best.pt",
+  "final_checkpoint": "reports/recon_dinov2/today_backbone_tokenlite/smoke_tokenlite_random_init/checkpoints/final.pt",
+  "parameter_count": 569642,
+  "best_score_path_plus_h8": 1.2103811502456665,
+  "warm_start": {
+    "status": "random_init_for_smoke_only",
+    "checkpoint": "checkpoints/recon_awr_wm_actioncond_v1/a3_small_residual/best.pt"
+  },
+  "history": [
+    {
+      "epoch": 1,
+      "train": {
+        "loss": 0.8965904712677002,
+        "path_nmse": 0.7039059698581696,
+        "h8_nmse": 0.8726966679096222,
+        "norm_ratio": 0.9537170231342316
+      },
+      "val": {
+        "h1_nmse": 0.38314348459243774,
+        "h4_nmse": 0.64305180311203,
+        "h8_nmse": 0.6256802082061768,
+        "path_nmse": 0.5847009420394897,
+        "h8_norm_ratio": 0.8861498832702637
+      },
+      "score_path_plus_h8": 1.2103811502456665,
+      "elapsed_sec": 0.7934553750001214
+    }
+  ]
+}
