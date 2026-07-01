@@ -323,7 +323,16 @@ def train_epoch(
     device: str,
 ) -> dict[str, float]:
     model.train()
-    totals: dict[str, float] = {"loss": 0.0, "path_nmse": 0.0, "h8_nmse": 0.0, "norm_ratio": 0.0}
+    totals: dict[str, float] = {
+        "loss": 0.0,
+        "path_nmse": 0.0,
+        "h8_nmse": 0.0,
+        "norm_ratio": 0.0,
+        "L_nmse": 0.0,
+        "L_cos": 0.0,
+        "L_norm": 0.0,
+        "L_radial": 0.0,
+    }
     count = 0
     for batch_index, batch in enumerate(loader):
         if args.max_train_batches is not None and batch_index >= args.max_train_batches:
@@ -358,6 +367,10 @@ def train_epoch(
         totals["path_nmse"] += float(losses["nmse"].mean().detach().cpu()) * n
         totals["h8_nmse"] += float(losses["nmse"][:, -1].mean().detach().cpu()) * n
         totals["norm_ratio"] += float(losses["norm_ratio"][:, -1].mean().detach().cpu()) * n
+        totals["L_nmse"] += float(losses["nmse"].mean().detach().cpu()) * n
+        totals["L_cos"] += float(losses["cosine"].mean().detach().cpu()) * n
+        totals["L_norm"] += float(losses["norm_loss"].mean().detach().cpu()) * n
+        totals["L_radial"] += float(losses["radial_loss"].mean().detach().cpu()) * n
     return {key: value / max(count, 1) for key, value in totals.items()}
 
 

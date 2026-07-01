@@ -1,0 +1,21 @@
+model_name: A3_tokenlite_calibrated_basenorm_g050
+base_config: configs/recon_dinov2/a3_tokenlite_dwconv_mlp_dim128_b2.yaml
+candidate_type: calibrated_tokenlite_backbone
+checkpoint_source: checkpoints/recon_awr_wm_actioncond_v1/a3_tokenlite_dwconv_mlp_dim128_b2/seed{seed}/best.pt
+checkpoint_derivation: config_only_weights_unchanged
+model_config_overrides:
+  objective_variant: a3_tokenlite_calibrated_basenorm_g050
+  base_norm_blend_gamma: 0.50
+base_norm_blend:
+  gamma: 0.50
+  scale_clamp: [0.75, 1.50]
+  allowed_inputs:
+    - A3_small_base_prediction_norm
+    - raw_TokenLite_prediction_norm
+  forbidden_inputs:
+    - target_future_latent
+    - future_ground_truth
+    - endpoint_or_planner_signal
+notes:
+  - This is an official eval candidate, not the global training default.
+  - It is inference-safe but indicates raw TokenLite amplitude calibration is imperfect.
