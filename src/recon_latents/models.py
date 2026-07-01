@@ -573,6 +573,7 @@ class ActionAffineWarpResidualActionCondV1A3TokenLite(nn.Module):
         rotation_bound: float = 0.35,
         log_scale_bound: float = 0.10,
         translation_bound: float = 0.35,
+        base_norm_blend_gamma: float = 0.0,
     ) -> None:
         super().__init__()
         if warp_action_dim != 3:
@@ -586,6 +587,7 @@ class ActionAffineWarpResidualActionCondV1A3TokenLite(nn.Module):
         self.residual_depth = residual_depth
         self.adapter_dim = adapter_dim
         self.adapter_blocks = adapter_blocks
+        self.base_norm_blend_gamma = float(base_norm_blend_gamma)
         self.warp = ActionAffineWarpOnly(
             action_dim=warp_action_dim,
             hidden_dim=warp_hidden_dim,
@@ -649,19 +651,35 @@ class ActionAffineWarpResidualActionCondV1A3TokenLite(nn.Module):
             film_features_t,
         )
 
+    def apply_base_norm_blend(self, raw: torch.Tensor, base: torch.Tensor) -> torch.Tensor:
+        gamma = self.base_norm_blend_gamma
+        if gamma <= 0.0:
+            return raw
+        raw_norm = torch.linalg.vector_norm(raw, dim=1, keepdim=True).clamp_min(1e-8)
+        base_norm = torch.linalg.vector_norm(base, dim=1, keepdim=True)
+        new_norm = (1.0 - gamma) * raw_norm + gamma * base_norm
+        scale = torch.clamp(new_norm / raw_norm, min=0.75, max=1.50)
+        return raw * scale
+
     def forward(self, z_t: torch.Tensor, action_features_t: torch.Tensor) -> torch.Tensor:
         warp_action_t, film_features_t = self.split_actions(action_features_t)
         z_warp, _, _ = self.warp.warp(z_t, warp_action_t)
-        return z_warp + self.correction(z_warp, film_features_t)
+        base = z_warp + self.alpha * self.base_correction(z_warp, film_features_t)
+        raw = base + self.tokenlite_scale * self.tokenlite(z_warp, film_features_t)
+        return self.apply_base_norm_blend(raw, base)
 
     def forward_with_diagnostics(self, z_t: torch.Tensor, action_features_t: torch.Tensor) -> dict[str, torch.Tensor]:
         warp_action_t, film_features_t = self.split_actions(action_features_t)
         z_warp, params, theta = self.warp.warp(z_t, warp_action_t)
         base = self.base_correction(z_warp, film_features_t)
         adapter = self.tokenlite(z_warp, film_features_t)
-        pred = z_warp + self.alpha * base + self.tokenlite_scale * adapter
+        base_pred = z_warp + self.alpha * base
+        raw = base_pred + self.tokenlite_scale * adapter
+        pred = self.apply_base_norm_blend(raw, base_pred)
         return {
             "pred": pred,
+            "raw_pred": raw,
+            "base_pred": base_pred,
             "z_warp": z_warp,
             "params": params,
             "theta": theta,

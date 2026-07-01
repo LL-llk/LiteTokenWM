@@ -70,6 +70,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-batches", type=int, default=None)
     parser.add_argument("--save-heatmaps", action="store_true")
     parser.add_argument("--action-ablation", action="store_true")
+    parser.add_argument("--base-norm-blend-gamma", type=float, default=None)
     parser.add_argument("--latency-warmup-iters", type=int, default=5)
     parser.add_argument("--latency-timed-iters", type=int, default=20)
     parser.add_argument("--seed", type=int, default=0)
@@ -89,6 +90,8 @@ def main() -> None:
     dataset = CachedLatentWindowDataset(args.latent_root, args.split, args.history_len, args.horizon)
     loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers)
     record = load_record(args.checkpoint, device)
+    if record.name == "A3_tokenlite" and args.base_norm_blend_gamma is not None:
+        record.model.base_norm_blend_gamma = float(args.base_norm_blend_gamma)
     context = build_subset_context(dataset, args)
     raw_action_std = dataset.all_actions().std(axis=0).astype(np.float32)
     metrics = evaluate(record, loader, context, raw_action_std, args, device)
@@ -147,6 +150,7 @@ def load_record(path: Path, device: str) -> BackboneRecord:
             adapter_blocks=int(cfg.get("adapter_blocks", 2)),
             warp_action_dim=int(cfg.get("warp_action_dim", 3)),
             film_action_dim=int(cfg.get("film_action_dim", 9)),
+            base_norm_blend_gamma=float(cfg.get("base_norm_blend_gamma", 0.0)),
         )
         action_kind = "actioncond_v1"
         normalizer = ActionNormalizer.from_state_dict(checkpoint["action_feature_normalizer"])
@@ -239,17 +243,27 @@ def evaluate(
         for mode in modes:
             mode_actions = transform_actions(raw_actions, mode, raw_action_std, rng)
             actions = prepare_actions(record, mode_actions, args.horizon)
-            pred = record.model.rollout(z_t, actions)
+            if record.name == "A3_tokenlite" and mode == "true_actions":
+                pred, diag = rollout_tokenlite_with_diagnostics(record.model, z_t, actions, record.model.base_norm_blend_gamma)
+            else:
+                pred = record.model.rollout(z_t, actions)
+                diag = None
             if mode == "true_actions":
                 update_per_patch(per_patch, pred, target)
+                if diag is not None:
+                    rows.setdefault("base_pred", []).append(window_metrics(diag["base_pred"], target))
+                    rows.setdefault("raw_pred", []).append(window_metrics(diag["raw_pred"], target))
+                    rows.setdefault("rescaled_to_base_norm", []).append(window_metrics(diag["rescaled_to_base_norm"], target))
+                    rows.setdefault("tokenlite_diagnostics", []).append(tokenlite_delta_metrics(diag["base_pred"], diag["raw_pred"]))
             finite_count += int(torch.isfinite(pred).flatten(1).all(dim=1).sum().item())
             total_count += int(pred.shape[0])
             rows[mode].append(window_metrics(pred, target))
     elapsed = time.perf_counter() - start
     arrays = {mode: concat_rows(mode_rows) for mode, mode_rows in rows.items()}
+    mode_arrays = {mode: arr for mode, arr in arrays.items() if mode in modes or mode in {"base_pred", "raw_pred", "rescaled_to_base_norm"}}
     subset_metrics = {
         mode: {subset: summarize_subset(metric_arrays, mask) for subset, mask in context["masks"].items()}
-        for mode, metric_arrays in arrays.items()
+        for mode, metric_arrays in mode_arrays.items()
     }
     true_all = subset_metrics["true_actions"]["all"]
     summary = flatten_summary(true_all, subset_metrics)
@@ -257,6 +271,15 @@ def evaluate(
     summary["eval_wall_sec"] = float(elapsed)
     summary["examples_per_sec"] = float(total_count / max(elapsed, EPS))
     summary.update(benchmark_latency(record, loader.dataset, args, device))
+    if "base_pred" in subset_metrics:
+        summary["base_norm_ratio"] = subset_metrics["base_pred"]["all"]["h8_norm_ratio"]["mean"]
+        summary["tokenlite_norm_ratio"] = true_all["h8_norm_ratio"]["mean"]
+        summary["tokenlite_rescaled_to_base_norm_nmse"] = subset_metrics["rescaled_to_base_norm"]["all"]["h8_nmse"]["mean"]
+        summary["tokenlite_rescaled_to_base_norm_path_nmse"] = subset_metrics["rescaled_to_base_norm"]["all"]["path_nmse"]["mean"]
+        summary["tokenlite_rescaled_to_base_norm_h8_norm_ratio"] = subset_metrics["rescaled_to_base_norm"]["all"]["h8_norm_ratio"]["mean"]
+        diag_arrays = concat_tokenlite_delta_rows(rows["tokenlite_diagnostics"])
+        summary["tokenlite_minus_base_delta_norm"] = float(diag_arrays["delta_norm"].mean())
+        summary["tokenlite_delta_base_cosine"] = float(diag_arrays["delta_base_cosine"].mean())
     return {
         "summary": summary,
         "subsets": subset_metrics,
@@ -291,6 +314,57 @@ def transform_actions(raw_actions: torch.Tensor, mode: str, raw_action_std: np.n
     raise ValueError(f"unknown action mode: {mode}")
 
 
+def rollout_tokenlite_with_diagnostics(
+    model: torch.nn.Module,
+    z_t: torch.Tensor,
+    actions: torch.Tensor,
+    gamma: float,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    old_gamma = float(model.base_norm_blend_gamma)
+    model.base_norm_blend_gamma = float(gamma)
+    current = z_t
+    preds = []
+    raw_preds = []
+    base_preds = []
+    rescaled_preds = []
+    try:
+        for step in range(actions.shape[1]):
+            details = model.forward_with_diagnostics(current, actions[:, step])
+            pred = details["pred"]
+            raw = details["raw_pred"]
+            base = details["base_pred"]
+            raw_norm = torch.linalg.vector_norm(raw, dim=1, keepdim=True).clamp_min(EPS)
+            base_norm = torch.linalg.vector_norm(base, dim=1, keepdim=True)
+            scale = torch.clamp(base_norm / raw_norm, min=0.75, max=1.50)
+            preds.append(pred)
+            raw_preds.append(raw)
+            base_preds.append(base)
+            rescaled_preds.append(raw * scale)
+            current = pred
+    finally:
+        model.base_norm_blend_gamma = old_gamma
+    return torch.stack(preds, dim=1), {
+        "raw_pred": torch.stack(raw_preds, dim=1),
+        "base_pred": torch.stack(base_preds, dim=1),
+        "rescaled_to_base_norm": torch.stack(rescaled_preds, dim=1),
+    }
+
+
+def tokenlite_delta_metrics(base: torch.Tensor, raw: torch.Tensor) -> dict[str, np.ndarray]:
+    delta = raw - base
+    delta_norm = torch.linalg.vector_norm(delta.flatten(2), dim=2)
+    base_flat = base.flatten(2)
+    delta_base_cosine = F.cosine_similarity(delta.flatten(2), base_flat, dim=2)
+    return {
+        "delta_norm": delta_norm.detach().cpu().numpy(),
+        "delta_base_cosine": delta_base_cosine.detach().cpu().numpy(),
+    }
+
+
+def concat_tokenlite_delta_rows(rows: list[dict[str, np.ndarray]]) -> dict[str, np.ndarray]:
+    return {key: np.concatenate([row[key] for row in rows], axis=0) for key in rows[0]}
+
+
 def window_metrics(pred: torch.Tensor, target: torch.Tensor) -> dict[str, np.ndarray]:
     mse = (pred - target).square().mean(dim=(2, 3, 4))
     denom = target.square().mean(dim=(2, 3, 4)).clamp_min(EPS)
@@ -298,12 +372,20 @@ def window_metrics(pred: torch.Tensor, target: torch.Tensor) -> dict[str, np.nda
     cosine = 1.0 - F.cosine_similarity(pred.flatten(2), target.flatten(2), dim=2)
     pred_norm = torch.linalg.vector_norm(pred.flatten(2), dim=2)
     target_norm = torch.linalg.vector_norm(target.flatten(2), dim=2).clamp_min(EPS)
+    pred_token_norm = torch.linalg.vector_norm(pred, dim=2)
+    target_token_norm = torch.linalg.vector_norm(target, dim=2).clamp_min(EPS)
+    alpha = (pred * target).sum(dim=2) / target.square().sum(dim=2).clamp_min(EPS)
+    log_norm_error = torch.abs(torch.log(pred_token_norm.clamp_min(EPS)) - torch.log(target_token_norm))
+    token_norm_mse = ((pred_token_norm / target_token_norm) - 1.0).square()
     return {
         "nmse": nmse.detach().cpu().numpy(),
         "cosine": cosine.detach().cpu().numpy(),
         "norm_ratio": (pred_norm / target_norm).detach().cpu().numpy(),
         "pred_norm": pred_norm.detach().cpu().numpy(),
         "target_norm": target_norm.detach().cpu().numpy(),
+        "radial_alpha": alpha.mean(dim=(2, 3)).detach().cpu().numpy(),
+        "log_norm_error": log_norm_error.mean(dim=(2, 3)).detach().cpu().numpy(),
+        "token_norm_mse": token_norm_mse.mean(dim=(2, 3)).detach().cpu().numpy(),
     }
 
 
@@ -321,11 +403,32 @@ def summarize_subset(arrays: dict[str, np.ndarray], mask: np.ndarray) -> dict[st
         "stepwise_cosine": stats_by_step(arrays["cosine"][mask]),
         "stepwise_norm_ratio": stats_by_step(arrays["norm_ratio"][mask]),
         "h1_nmse": scalar_stats(arrays["nmse"][mask, 0]),
+        "h2_nmse": scalar_stats(arrays["nmse"][mask, min(1, arrays["nmse"].shape[1] - 1)]),
+        "h3_nmse": scalar_stats(arrays["nmse"][mask, min(2, arrays["nmse"].shape[1] - 1)]),
         "h4_nmse": scalar_stats(arrays["nmse"][mask, min(3, arrays["nmse"].shape[1] - 1)]),
+        "h5_nmse": scalar_stats(arrays["nmse"][mask, min(4, arrays["nmse"].shape[1] - 1)]),
+        "h6_nmse": scalar_stats(arrays["nmse"][mask, min(5, arrays["nmse"].shape[1] - 1)]),
+        "h7_nmse": scalar_stats(arrays["nmse"][mask, min(6, arrays["nmse"].shape[1] - 1)]),
         "h8_nmse": scalar_stats(arrays["nmse"][mask, -1]),
         "path_nmse": scalar_stats(arrays["nmse"][mask].mean(axis=1)),
         "h1_norm_ratio": scalar_stats(arrays["norm_ratio"][mask, 0]),
+        "h2_norm_ratio": scalar_stats(arrays["norm_ratio"][mask, min(1, arrays["norm_ratio"].shape[1] - 1)]),
+        "h3_norm_ratio": scalar_stats(arrays["norm_ratio"][mask, min(2, arrays["norm_ratio"].shape[1] - 1)]),
+        "h4_norm_ratio": scalar_stats(arrays["norm_ratio"][mask, min(3, arrays["norm_ratio"].shape[1] - 1)]),
+        "h5_norm_ratio": scalar_stats(arrays["norm_ratio"][mask, min(4, arrays["norm_ratio"].shape[1] - 1)]),
+        "h6_norm_ratio": scalar_stats(arrays["norm_ratio"][mask, min(5, arrays["norm_ratio"].shape[1] - 1)]),
+        "h7_norm_ratio": scalar_stats(arrays["norm_ratio"][mask, min(6, arrays["norm_ratio"].shape[1] - 1)]),
         "h8_norm_ratio": scalar_stats(arrays["norm_ratio"][mask, -1]),
+        "h1_cosine": scalar_stats(arrays["cosine"][mask, 0]),
+        "h4_cosine": scalar_stats(arrays["cosine"][mask, min(3, arrays["cosine"].shape[1] - 1)]),
+        "h6_cosine": scalar_stats(arrays["cosine"][mask, min(5, arrays["cosine"].shape[1] - 1)]),
+        "h8_cosine": scalar_stats(arrays["cosine"][mask, -1]),
+        "h1_radial_alpha": scalar_stats(arrays["radial_alpha"][mask, 0]),
+        "h4_radial_alpha": scalar_stats(arrays["radial_alpha"][mask, min(3, arrays["radial_alpha"].shape[1] - 1)]),
+        "h6_radial_alpha": scalar_stats(arrays["radial_alpha"][mask, min(5, arrays["radial_alpha"].shape[1] - 1)]),
+        "h8_radial_alpha": scalar_stats(arrays["radial_alpha"][mask, -1]),
+        "h8_log_norm_error": scalar_stats(arrays["log_norm_error"][mask, -1]),
+        "h8_token_norm_mse": scalar_stats(arrays["token_norm_mse"][mask, -1]),
         "pred_norm_mean": float(arrays["pred_norm"][mask].mean()),
         "pred_norm_std": float(arrays["pred_norm"][mask].std()),
         "target_norm_mean": float(arrays["target_norm"][mask].mean()),
@@ -344,11 +447,33 @@ def scalar_stats(values: np.ndarray) -> dict[str, float]:
 def flatten_summary(true_all: dict[str, Any], subset_metrics: dict[str, dict[str, dict[str, Any]]]) -> dict[str, Any]:
     summary: dict[str, Any] = {
         "h1_nmse": true_all["h1_nmse"]["mean"],
+        "h2_nmse": true_all["h2_nmse"]["mean"],
+        "h3_nmse": true_all["h3_nmse"]["mean"],
         "h4_nmse": true_all["h4_nmse"]["mean"],
+        "h5_nmse": true_all["h5_nmse"]["mean"],
+        "h6_nmse": true_all["h6_nmse"]["mean"],
+        "h7_nmse": true_all["h7_nmse"]["mean"],
         "h8_nmse": true_all["h8_nmse"]["mean"],
         "path_nmse": true_all["path_nmse"]["mean"],
         "h1_norm_ratio": true_all["h1_norm_ratio"]["mean"],
+        "h2_norm_ratio": true_all["h2_norm_ratio"]["mean"],
+        "h3_norm_ratio": true_all["h3_norm_ratio"]["mean"],
+        "h4_norm_ratio": true_all["h4_norm_ratio"]["mean"],
+        "h5_norm_ratio": true_all["h5_norm_ratio"]["mean"],
+        "h6_norm_ratio": true_all["h6_norm_ratio"]["mean"],
+        "h7_norm_ratio": true_all["h7_norm_ratio"]["mean"],
         "h8_norm_ratio": true_all["h8_norm_ratio"]["mean"],
+        "h1_cosine": true_all["h1_cosine"]["mean"],
+        "h4_cosine": true_all["h4_cosine"]["mean"],
+        "h6_cosine": true_all["h6_cosine"]["mean"],
+        "h8_cosine": true_all["h8_cosine"]["mean"],
+        "h1_radial_alpha_mean": true_all["h1_radial_alpha"]["mean"],
+        "h4_radial_alpha_mean": true_all["h4_radial_alpha"]["mean"],
+        "h6_radial_alpha_mean": true_all["h6_radial_alpha"]["mean"],
+        "h8_radial_alpha_mean": true_all["h8_radial_alpha"]["mean"],
+        "h8_radial_alpha_std": true_all["h8_radial_alpha"]["std"],
+        "h8_log_norm_error": true_all["h8_log_norm_error"]["mean"],
+        "h8_token_norm_mse": true_all["h8_token_norm_mse"]["mean"],
         "turning_nmse": subset_metrics["true_actions"]["turning"]["h8_nmse"]["mean"],
         "strongest_nmse": subset_metrics["true_actions"]["strongest"]["h8_nmse"]["mean"],
         "high_delta_nmse": subset_metrics["true_actions"]["high_delta"]["h8_nmse"]["mean"],

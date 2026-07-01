@@ -58,6 +58,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--lambda-cos", type=float, default=0.02)
     parser.add_argument("--lambda-norm", type=float, default=0.01)
     parser.add_argument("--lambda-delta", type=float, default=0.0)
+    parser.add_argument("--lambda-radial", type=float, default=0.0)
+    parser.add_argument("--base-norm-blend-gamma", type=float, default=0.0)
     parser.add_argument("--hidden-dim", type=int, default=96)
     parser.add_argument("--residual-depth", type=int, default=2)
     parser.add_argument("--adapter-dim", type=int, default=128)
@@ -95,20 +97,31 @@ def main() -> None:
         residual_depth=args.residual_depth,
         adapter_dim=args.adapter_dim,
         adapter_blocks=args.adapter_blocks,
+        base_norm_blend_gamma=args.base_norm_blend_gamma,
     )
     warm_start = load_warm_start(model, args)
     model.to(train_device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     scaler = make_scaler(args.amp, train_device)
     best_state: dict[str, torch.Tensor] | None = None
+    best_norm_gated_state: dict[str, torch.Tensor] | None = None
     best_score = float("inf")
+    best_norm_gated_score = float("inf")
     history = []
     start = time.perf_counter()
     for epoch in range(1, args.epochs + 1):
         train_metrics = train_epoch(model, train_loader, feature_normalizer, optimizer, scaler, args, train_device)
         val_metrics = evaluate_quick(model, val_loader, feature_normalizer, args, eval_device)
         score = val_metrics["path_nmse"] + val_metrics["h8_nmse"]
-        row = {"epoch": epoch, "train": train_metrics, "val": val_metrics, "score_path_plus_h8": score, "elapsed_sec": time.perf_counter() - start}
+        norm_score = norm_gated_score(val_metrics)
+        row = {
+            "epoch": epoch,
+            "train": train_metrics,
+            "val": val_metrics,
+            "score_path_plus_h8": score,
+            "norm_gated_score": norm_score,
+            "elapsed_sec": time.perf_counter() - start,
+        }
         history.append(row)
         print(
             f"A3_tokenlite seed={args.seed} epoch={epoch:03d} "
@@ -117,35 +130,38 @@ def main() -> None:
         if score < best_score:
             best_score = score
             best_state = copy.deepcopy(model.state_dict())
+        if norm_score < best_norm_gated_score:
+            best_norm_gated_score = norm_score
+            best_norm_gated_state = copy.deepcopy(model.state_dict())
+        torch.save(
+            checkpoint_payload(model.state_dict(), feature_normalizer, feature_report, warm_start, history, args, norm_score),
+            args.checkpoint_dir / f"epoch_{epoch:03d}.pt",
+        )
     if best_state is None:
         raise RuntimeError("no best A3_tokenlite state captured")
+    if best_norm_gated_state is None:
+        raise RuntimeError("no best norm-gated A3_tokenlite state captured")
     best_path = args.checkpoint_dir / "best.pt"
+    best_norm_gated_path = args.checkpoint_dir / "best_norm_gated.pt"
     final_path = args.checkpoint_dir / "final.pt"
-    checkpoint_payload = {
-        "model_state": best_state,
-        "model_config": model_config(args),
-        "action_feature_normalizer": feature_normalizer.state_dict(),
-        "action_feature_normalizer_report": feature_report,
-        "variant": MODEL_VARIANT,
-        "run_name": "a3_tokenlite_dwconv_mlp_dim128_b2",
-        "seed": args.seed,
-        "history": history,
-        "best_score_path_plus_h8": best_score,
-        "warm_start": warm_start,
-        "train_objective": "L_H1 + 0.5*mean(H1..H4) + 0.25*mean(H1..H8), step loss = NMSE + 0.02*cosine + 0.01*norm",
-    }
-    torch.save(checkpoint_payload, best_path)
-    checkpoint_payload["model_state"] = model.state_dict()
-    torch.save(checkpoint_payload, final_path)
+    payload = checkpoint_payload(best_state, feature_normalizer, feature_report, warm_start, history, args, best_score)
+    torch.save(payload, best_path)
+    torch.save(
+        checkpoint_payload(best_norm_gated_state, feature_normalizer, feature_report, warm_start, history, args, best_norm_gated_score),
+        best_norm_gated_path,
+    )
+    torch.save(checkpoint_payload(model.state_dict(), feature_normalizer, feature_report, warm_start, history, args, score), final_path)
     summary = {
         "status": "complete",
         "seed": args.seed,
         "train_device": train_device,
         "eval_device": eval_device,
         "best_checkpoint": str(best_path),
+        "best_norm_gated_checkpoint": str(best_norm_gated_path),
         "final_checkpoint": str(final_path),
         "parameter_count": count_parameters(model),
         "best_score_path_plus_h8": best_score,
+        "best_norm_gated_score": best_norm_gated_score,
         "warm_start": warm_start,
         "history": history,
     }
@@ -198,6 +214,33 @@ def load_warm_start(model: torch.nn.Module, args: argparse.Namespace) -> dict[st
     }
 
 
+def checkpoint_payload(
+    state: dict[str, torch.Tensor],
+    normalizer: ActionNormalizer,
+    feature_report: dict[str, Any],
+    warm_start: dict[str, Any],
+    history: list[dict[str, Any]],
+    args: argparse.Namespace,
+    score: float,
+) -> dict[str, Any]:
+    return {
+        "model_state": state,
+        "model_config": model_config(args),
+        "action_feature_normalizer": normalizer.state_dict(),
+        "action_feature_normalizer_report": feature_report,
+        "variant": MODEL_VARIANT,
+        "run_name": "a3_tokenlite_dwconv_mlp_dim128_b2",
+        "seed": args.seed,
+        "history": history,
+        "score": float(score),
+        "warm_start": warm_start,
+        "train_objective": (
+            "L_H1 + 0.5*mean(H1..H4) + 0.25*mean(H1..H8), "
+            "step loss = NMSE + lambda_cos*cosine + lambda_norm*improved_norm + lambda_radial*radial"
+        ),
+    }
+
+
 def model_config(args: argparse.Namespace) -> dict[str, Any]:
     return {
         "variant": MODEL_VARIANT,
@@ -216,6 +259,8 @@ def model_config(args: argparse.Namespace) -> dict[str, Any]:
         "lambda_cos": args.lambda_cos,
         "lambda_norm": args.lambda_norm,
         "lambda_delta": args.lambda_delta,
+        "lambda_radial": args.lambda_radial,
+        "base_norm_blend_gamma": args.base_norm_blend_gamma,
     }
 
 
@@ -247,9 +292,25 @@ def step_losses(pred: torch.Tensor, target: torch.Tensor, lambda_cos: float, lam
     cosine = 1.0 - F.cosine_similarity(pred.flatten(2), target.flatten(2), dim=2)
     pred_norm = torch.linalg.vector_norm(pred.flatten(2), dim=2)
     target_norm = torch.linalg.vector_norm(target.flatten(2), dim=2).clamp_min(1e-8)
-    norm_loss = ((pred_norm / target_norm) - 1.0).square()
+    token_pred_norm = torch.linalg.vector_norm(pred, dim=2).clamp_min(1e-8)
+    token_target_norm = torch.linalg.vector_norm(target, dim=2).clamp_min(1e-8)
+    token_log_norm = (torch.log(token_pred_norm) - torch.log(token_target_norm)).square().mean(dim=(2, 3))
+    token_rel_norm = ((token_pred_norm / token_target_norm) - 1.0).square().mean(dim=(2, 3))
+    pred_energy = pred.square().mean(dim=(0, 2, 3, 4)).clamp_min(1e-8)
+    target_energy = target.square().mean(dim=(0, 2, 3, 4)).clamp_min(1e-8)
+    energy_loss = (torch.log(pred_energy) - torch.log(target_energy)).square()[None, :].expand_as(token_log_norm)
+    norm_loss = 0.5 * token_log_norm + 0.25 * token_rel_norm + 0.25 * energy_loss
+    radial_alpha = (pred * target).sum(dim=2) / target.square().sum(dim=2).clamp_min(1e-8)
+    radial_loss = (radial_alpha - 1.0).square().mean(dim=(2, 3))
     step = nmse + lambda_cos * cosine + lambda_norm * norm_loss
-    return {"step_loss": step, "nmse": nmse, "cosine": cosine, "norm_loss": norm_loss, "norm_ratio": pred_norm / target_norm}
+    return {
+        "step_loss": step,
+        "nmse": nmse,
+        "cosine": cosine,
+        "norm_loss": norm_loss,
+        "radial_loss": radial_loss,
+        "norm_ratio": pred_norm / target_norm,
+    }
 
 
 def train_epoch(
@@ -272,6 +333,7 @@ def train_epoch(
         with autocast_context(args.amp, device):
             pred = model.rollout(z_t, actions)
             losses = step_losses(pred.float(), target, args.lambda_cos, args.lambda_norm)
+            losses["step_loss"] = losses["step_loss"] + args.lambda_radial * losses["radial_loss"]
             sample_loss = (
                 losses["step_loss"][:, 0]
                 + args.lambda_h4 * losses["step_loss"][:, :4].mean(dim=1)
@@ -316,17 +378,41 @@ def evaluate_quick(
         z_t, actions, target = prepare_batch(batch, normalizer, device, args.horizon)
         pred = model.rollout(z_t, actions)
         losses = step_losses(pred, target, args.lambda_cos, args.lambda_norm)
-        rows.append(torch.stack([losses["nmse"][:, 0], losses["nmse"][:, 3], losses["nmse"][:, -1], losses["nmse"].mean(dim=1), losses["norm_ratio"][:, -1]], dim=1).cpu())
+        rows.append(
+            torch.stack(
+                [
+                    losses["nmse"][:, 0],
+                    losses["nmse"][:, 3],
+                    losses["nmse"][:, 5],
+                    losses["nmse"][:, -1],
+                    losses["nmse"].mean(dim=1),
+                    losses["norm_ratio"][:, -1],
+                ],
+                dim=1,
+            ).cpu()
+        )
     if not rows:
         raise RuntimeError("no validation rows collected")
     merged = torch.cat(rows, dim=0).numpy()
     return {
         "h1_nmse": float(merged[:, 0].mean()),
         "h4_nmse": float(merged[:, 1].mean()),
-        "h8_nmse": float(merged[:, 2].mean()),
-        "path_nmse": float(merged[:, 3].mean()),
-        "h8_norm_ratio": float(merged[:, 4].mean()),
+        "h6_nmse": float(merged[:, 2].mean()),
+        "h8_nmse": float(merged[:, 3].mean()),
+        "path_nmse": float(merged[:, 4].mean()),
+        "h8_norm_ratio": float(merged[:, 5].mean()),
     }
+
+
+def norm_gated_score(metrics: dict[str, float]) -> float:
+    h8 = metrics["h8_nmse"]
+    path = metrics["path_nmse"]
+    h4 = metrics["h4_nmse"]
+    h6 = metrics["h6_nmse"]
+    norm = metrics["h8_norm_ratio"]
+    if norm >= 0.800 and h8 <= 0.470 and path <= 0.405:
+        return h8 + path + 0.25 * h4 + 0.25 * h6
+    return h8 + path + 5.0 * max(0.0, 0.800 - norm) ** 2
 
 
 def write_json(path: Path, payload: dict[str, Any]) -> None:
