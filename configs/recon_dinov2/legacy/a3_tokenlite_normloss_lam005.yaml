@@ -1,10 +1,10 @@
-model_name: a3_tokenlite_normloss_lam003
-base_config: configs/recon_dinov2/a3_tokenlite_dwconv_mlp_dim128_b2.yaml
+model_name: a3_tokenlite_normloss_lam005
+base_config: configs/recon_dinov2/current/a3_tokenlite_dwconv_mlp_dim128_b2.yaml
 architecture: A3TokenLiteResidual
 base_norm_blend_gamma: 0.0
 loss:
   lambda_cos: 0.02
-  lambda_norm: 0.03
+  lambda_norm: 0.05
   lambda_radial: 0.0
   norm_loss: improved_token_log_rel_energy
 training:

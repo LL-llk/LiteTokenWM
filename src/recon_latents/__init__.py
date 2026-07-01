@@ -16,15 +16,17 @@ from .actions import (
 from .dataset import ReconDinoLatentDataset
 from .models import (
     ActionAffineWarpOnly,
-    ActionAffineWarpResidual,
     ActionAffineWarpResidualActionCondV1A0Split,
     ActionAffineWarpResidualActionCondV1A3Small,
     ActionAffineWarpResidualActionCondV1A3TokenLite,
+    count_parameters,
+)
+from .legacy_models import (
+    ActionAffineWarpResidual,
     Conv1x1FiLMResidualBaseline,
     IdentityBaseline,
     NoActionResidualBaseline,
     NoActionWarpResidualControl,
-    count_parameters,
 )
 
 __all__ = [

@@ -39,7 +39,11 @@ MODEL_VARIANT = "action_affine_warp_residual_actioncond_v1_a3_tokenlite"
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--latent-root", type=Path, default=Path("data/processed/recon_dinov2_vits14_224"))
-    parser.add_argument("--config", type=Path, default=Path("configs/recon_dinov2/a3_tokenlite_dwconv_mlp_dim128_b2.yaml"))
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=Path("configs/recon_dinov2/current/a3_tokenlite_dwconv_mlp_dim128_b2.yaml"),
+    )
     parser.add_argument("--warm-start-checkpoint", type=Path, default=Path("checkpoints/recon_awr_wm_actioncond_v1/a3_small_residual/best.pt"))
     parser.add_argument("--history-len", type=int, default=1)
     parser.add_argument("--horizon", type=int, default=8)
